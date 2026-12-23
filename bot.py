@@ -23,6 +23,7 @@ import json
 import time
 import signal
 import asyncio
+import shutil
 import tempfile
 import threading
 import traceback
@@ -44,7 +45,11 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 # بدائل مجانية على الـ free tier وقت كتابة الملف:
 #   gemini-3.8-flash  |  gemini-3.6-flash  |  gemini-3.5-flash-lite  |  gemini-helium
 
-MAX_TELEGRAM_MB = 20          # أقصى حجم ملف البوت يقدر ينزّله من تليجرام
+# سيرفر Bot API محلي (اختياري): لو BOT_API_ROOT مضبوط (مثل http://127.0.0.1:8081)
+# البوت بيشتغل على السيرفر المحلي وحد التنزيل بيبقى 2000 ميجا بدل 20.
+# من غيره بيشتغل على api.telegram.org العادي زي ما هو.
+BOT_API_ROOT = os.getenv("BOT_API_ROOT", "").rstrip("/")
+MAX_TELEGRAM_MB = 2000 if BOT_API_ROOT else 20
 MAX_UPLOAD_MB = 2000          # أقصى حجم ملف في Files API
 
 # ============================================================
@@ -387,52 +392,210 @@ def fmt_duration(seconds):
     return f"{ar_num(m)} دقيقة"
 
 
+EN_FONT = "Helvetica"
+EN_FONT_B = "Helvetica-Bold"
+EN_FONT_I = "Helvetica-Oblique"
+
+
+def _rich_words(text):
+    """Split **bold** markup into (word, bold) tokens."""
+    text = clean_text(text)
+    tokens = []
+    for i, part in enumerate(re.split(r"\*\*(.+?)\*\*", text)):
+        if not part:
+            continue
+        for w in part.split():
+            tokens.append((w, i % 2 == 1))
+    return tokens
+
+
+def _rich_lines(text, size, max_w):
+    lines, cur, cur_w = [], [], 0.0
+    space = pdfmetrics.stringWidth(" ", EN_FONT, size)
+    for word, bold in _rich_words(text):
+        font = EN_FONT_B if bold else EN_FONT
+        w = pdfmetrics.stringWidth(word, font, size)
+        add = w if not cur else space + w
+        if cur and cur_w + add > max_w:
+            lines.append(cur)
+            cur, cur_w = [(word, bold)], w
+        else:
+            cur.append((word, bold))
+            cur_w += add
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+class EnglishNotePDF:
+    """Lecture note PDF: numbered sections, MCQ POINT boxes, Important Notes."""
+
+    def __init__(self, path, title, total_pages=None):
+        self.c = canvas.Canvas(str(path), pagesize=A4)
+        self.c.setTitle(title or "Lecture Note")
+        self.title = title or "Lecture Note"
+        self.total = total_pages
+        self.page = 0
+        self._new_page(first=True)
+
+    def _new_page(self, first=False):
+        if not first:
+            self._footer()
+            self.c.showPage()
+        self.page += 1
+        self.y = PAGE_H - MARGIN
+        if first:
+            self._header()
+
+    def _footer(self):
+        self.c.setFont(EN_FONT, 8)
+        self.c.setFillColorRGB(*GREY)
+        txt = f"Page {self.page}" + (f" of {self.total}" if self.total else "")
+        self.c.drawCentredString(PAGE_W / 2, MARGIN - 16, txt)
+
+    def _header(self):
+        size = 17
+        lines = _rich_lines(self.title, size, PAGE_W - 2 * MARGIN)
+        self.c.setFillColorRGB(*NAVY)
+        for ln in lines:
+            self._draw_rich(ln, PAGE_W / 2, self.y, size, center=True, force_bold=True)
+            self.y -= size * 1.25
+        self.y -= 2
+        self.c.setStrokeColorRGB(*AMBER)
+        self.c.setLineWidth(2.2)
+        self.c.line(MARGIN, self.y, PAGE_W - MARGIN, self.y)
+        self.y -= 26
+
+    def _draw_rich(self, line, x, y, size, center=False, force_bold=False):
+        space = pdfmetrics.stringWidth(" ", EN_FONT, size)
+        widths = [pdfmetrics.stringWidth(w, EN_FONT_B if (b or force_bold) else EN_FONT, size)
+                  for w, b in line]
+        total = sum(widths) + space * max(0, len(line) - 1)
+        cx = x - total / 2 if center else x
+        for (word, bold), w in zip(line, widths):
+            self.c.setFont(EN_FONT_B if (bold or force_bold) else EN_FONT, size)
+            self.c.drawString(cx, y, word)
+            cx += w + space
+
+    def _ensure(self, h):
+        if self.y - h < BOTTOM:
+            self._new_page()
+
+    def section(self, number, heading):
+        self._ensure(64)
+        self.y -= 6
+        self.c.setFillColorRGB(*AMBER)
+        self.c.setFont(EN_FONT_B, 15)
+        self.c.drawString(MARGIN, self.y, f"{number:02d}")
+        self.c.setFillColorRGB(*NAVY)
+        self.c.setFont(EN_FONT_B, 13.5)
+        self.c.drawString(MARGIN + 34, self.y, clean_text(heading)[:90])
+        self.y -= 10
+        self.c.setStrokeColorRGB(0.85, 0.85, 0.85)
+        self.c.setLineWidth(0.8)
+        self.c.line(MARGIN, self.y, PAGE_W - MARGIN, self.y)
+        self.y -= 22
+
+    def subheading(self, text):
+        self._ensure(34)
+        self.c.setFillColorRGB(*NAVY)
+        self.c.setFont(EN_FONT_B, 11.5)
+        self.c.drawString(MARGIN, self.y, clean_text(text)[:100])
+        self.y -= 8
+        self.c.setStrokeColorRGB(*AMBER)
+        self.c.setLineWidth(1.2)
+        w = pdfmetrics.stringWidth(clean_text(text)[:100], EN_FONT_B, 11.5)
+        self.c.line(MARGIN, self.y, MARGIN + min(w, PAGE_W - 2 * MARGIN), self.y)
+        self.y -= 18
+
+    def paragraph(self, text, size=10.6, bullet=False):
+        max_w = PAGE_W - 2 * MARGIN - (16 if bullet else 0)
+        lines = _rich_lines(text, size, max_w)
+        if not lines:
+            return
+        lead = size * 1.5
+        self._ensure(len(lines) * lead + 6)
+        self.c.setFillColorRGB(*INK)
+        if bullet:
+            self.c.setFillColorRGB(*NAVY)
+            self.c.circle(MARGIN + 4, self.y + 3.5, 1.9, fill=1, stroke=0)
+            self.c.setFillColorRGB(*INK)
+        for ln in lines:
+            self._draw_rich(ln, MARGIN + (16 if bullet else 0), self.y, size)
+            self.y -= lead
+        self.y -= 5
+
+    def mcq_box(self, text):
+        size = 10.4
+        max_w = PAGE_W - 2 * MARGIN - 24
+        lines = _rich_lines(text, size, max_w)
+        if not lines:
+            return
+        lead = size * 1.5
+        h = 20 + len(lines) * lead + 10
+        self._ensure(h + 8)
+        top = self.y + 12
+        self.c.setFillColorRGB(0.999, 0.965, 0.875)
+        self.c.roundRect(MARGIN, top - h, PAGE_W - 2 * MARGIN, h, 4, fill=1, stroke=0)
+        self.c.setFillColorRGB(*AMBER)
+        self.c.rect(MARGIN, top - h, 3, h, fill=1, stroke=0)
+        self.c.setFont(EN_FONT_B, 9.5)
+        self.c.drawString(MARGIN + 12, top - 16, "MCQ POINT")
+        self.c.setFillColorRGB(*INK)
+        y = top - 16 - lead
+        for ln in lines:
+            self._draw_rich(ln, MARGIN + 12, y, size)
+            y -= lead
+        self.y = top - h - 14
+
+    def close(self):
+        self._footer()
+        self.c.showPage()
+        self.c.save()
+        return self.page
+
+
 def _render(note, meta, path, total):
-    """يرسم المذكرة مرة واحدة، ويرجّع عدد الصفحات."""
-    title = note.get("title") or "مذكرة محاضرة"
-    parts = [today_ar()]
-    if meta.get("duration"):
-        parts.append(fmt_duration(meta["duration"]))
-    if meta.get("filename"):
-        parts.append(str(meta["filename"])[:60])
-    doc = NotePDF(path, title, "  |  ".join(p for p in parts if p), total)
-
-    summary = [str(x) for x in (note.get("summary") or []) if str(x).strip()]
-    if summary:
-        doc.section("الخلاصة السريعة")
-        for item in summary[:6]:
-            doc.bullet(item)
-
-    for sec in (note.get("sections") or [])[:14]:
-        if not isinstance(sec, dict):
-            continue
+    title = clean_text(note.get("title") or "Lecture Note")
+    doc = EnglishNotePDF(path, title, total)
+    mcq_all = []
+    sections = [x for x in (note.get("sections") or []) if isinstance(x, dict)]
+    for i, sec in enumerate(sections[:16], 1):
         heading = str(sec.get("heading") or "").strip()
-        pts = sec.get("points") or []
-        if not heading or not pts:
+        if not heading:
             continue
-        doc.section(heading)
-        for p in pts[:14]:
-            if isinstance(p, dict):
-                txt = str(p.get("text") or "").strip()
-                imp = bool(p.get("important"))
-            else:
-                txt, imp = str(p).strip(), False
-            if txt:
-                doc.bullet(txt, important=imp)
-
-    stressed = [s for s in (note.get("stressed") or []) if isinstance(s, dict)]
-    if stressed:
-        doc.section("اللي الدكتور أكد عليه")
-        for s in stressed[:12]:
-            doc.stressed_row(str(s.get("timestamp") or ""), str(s.get("text") or ""))
-
-    takeaways = [str(x) for x in (note.get("exam_takeaways") or []) if str(x).strip()]
-    if takeaways:
-        doc.section("نقاط بتحسم سؤال الامتحان")
-        for i, t in enumerate(takeaways[:8], 1):
-            doc.bullet(f"{ar_num(i)}. {t}", important=True)
-
-    doc.note_line("المذكرة دي متولّدة من تسجيل المحاضرة، راجعها مع المحاضرة الأصلية قبل الامتحان.")
+        doc.section(i, heading)
+        subs = [x for x in (sec.get("subsections") or []) if isinstance(x, dict)]
+        if subs:
+            for sub in subs[:8]:
+                if str(sub.get("heading") or "").strip():
+                    doc.subheading(str(sub["heading"]).strip())
+                for pt in (sub.get("points") or [])[:14]:
+                    txt = str(pt.get("text") if isinstance(pt, dict) else pt).strip()
+                    if txt:
+                        doc.paragraph(txt, bullet=True)
+                for m in (sub.get("mcq_points") or [])[:4]:
+                    if str(m).strip():
+                        doc.mcq_box(str(m).strip())
+                        mcq_all.append(str(m).strip())
+        else:
+            for pt in (sec.get("points") or [])[:16]:
+                txt = str(pt.get("text") if isinstance(pt, dict) else pt).strip()
+                if txt:
+                    doc.paragraph(txt, bullet=True)
+            for m in (sec.get("mcq_points") or [])[:4]:
+                if str(m).strip():
+                    doc.mcq_box(str(m).strip())
+                    mcq_all.append(str(m).strip())
+    notes = [str(x).strip() for x in (note.get("important_notes") or []) if str(x).strip()]
+    if not notes:
+        notes = mcq_all
+    if notes:
+        doc.section(len(sections) + 1, "Important Notes")
+        for n in notes[:14]:
+            doc.paragraph(n, bullet=True)
+    doc.paragraph("Generated from the lecture recording. Review against the original lecture before the exam.",
+                  size=8.6)
     return doc.close()
 
 
@@ -457,40 +620,44 @@ from google import genai
 from google.genai import types as genai_types
 
 SYSTEM_PROMPT = (
-    "أنت مساعد مذاكرة لطالب صيدلة مصري. بتسمع تسجيل محاضرة جامعية بالعربي المصري "
-    "مخلوط بمصطلحات طبية بالإنجليزي، وبتطلع منه مذكرة مرتّبة جاهزة للامتحان. "
-    "مهمتك تنظيم اللي اتقال فعلاً، مش تأليف. لو حاجة مش واضحة في التسجيل، سيبها برّه."
+    "You are a study assistant for an Egyptian pharmacy student. You listen to a university "
+    "lecture recording (Egyptian Arabic mixed with English medical terms) and produce a clean "
+    "English lecture note ready for the exam. Organize only what was actually said. Never invent "
+    "facts, drug names, numbers, or mechanisms that were not in the recording. If something is "
+    "unclear in the audio, leave it out."
 )
 
-USER_PROMPT = """فرّغ التسجيل ده واعملي منه مذكرة مذاكرة.
+USER_PROMPT = """Transcribe this lecture recording and turn it into a structured English study note.
 
-رجّع JSON بس (من غير أي كلام قبله أو بعده) بالشكل ده بالظبط:
+Return JSON only (nothing before or after it), exactly in this shape:
 
 {
-  "title": "عنوان المحاضرة (مصطلح إنجليزي لو موجود + عربي قصير)",
-  "summary": ["٣ إلى ٥ سطور: أهم اللي قاله"],
+  "title": "Lecture title in English",
   "sections": [
     {
-      "heading": "عنوان القسم بالعربي",
-      "points": [
-        {"text": "نقطة قصيرة جاهزة للمذاكرة", "important": true}
+      "heading": "Section heading in English",
+      "subsections": [
+        {
+          "heading": "Subheading in English",
+          "points": [
+            {"text": "One clear study point. Mark key terms like **dopamine** with double asterisks."}
+          ],
+          "mcq_points": ["The single most exam-testable fact of this subsection, as one complete sentence."]
+        }
       ]
     }
   ],
-  "stressed": [
-    {"timestamp": "MM:SS", "text": "الحاجة اللي الدكتور أكد عليها أو قال إنها مهمة/هتيجي في الامتحان"}
-  ],
-  "exam_takeaways": ["٣ إلى ٦ سطور قصيرة بتحسم سؤال امتحان"]
+  "important_notes": ["Short high-yield facts repeated at the end, one sentence each."]
 }
 
-قواعد لازم تلتزم بيها:
-- الخانة "text" جملة قصيرة واحدة، مش فقرة. المصطلح الطبي يفضل إنجليزي زي ما اتقال.
-- "important": true للنقطة اللي الدكتور شدّد عليها أو كررها.
-- "stressed": بس الحاجات اللي الدكتور قالها صريح إنها مهمة أو هتيجي في الامتحان أو كررها. لو مفيش، سيبها [] .
-- "timestamp": توقيت الحاجة في التسجيل بصيغة MM:SS أو HH:MM:SS.
-- من ٤ لـ ١٢ قسم، حسب طول المحاضرة. الأقسام اللي مالهاش محتوى في التسجيل ماتكتبهاش.
-- ماتضيفش معلومات من برّه التسجيل، ولا تخترع أرقام أو أسماء أدوية ما اتقالتش.
-- اللغة: عربي مصري بسيط + المصطلحات بالإنجليزي.
+Rules you must follow:
+- Write everything in clear medical English, even if the lecturer spoke Arabic.
+- 3 to 8 sections depending on lecture length; each section has 1 to 4 subsections.
+- Each point is one or two short sentences, not a paragraph. Bold the key drug names, receptors, pathways and numbers with **double asterisks**.
+- "mcq_points": only facts that could directly be an MCQ (mechanism, drug of choice, main side effect, pathway, definition). One per subsection, two at most. If none, use [].
+- "important_notes": collect the highest-yield facts from the whole lecture (5 to 10), short and direct.
+- Use ONLY what the lecturer actually said. Do not add outside knowledge, do not invent numbers, doses, drug names or classifications that were not mentioned.
+- If the lecturer stressed or repeated something, make sure it appears in mcq_points and important_notes.
 """
 
 _client = None
@@ -561,7 +728,7 @@ def request_note(file_obj):
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
                 {"type": "text", "text": USER_PROMPT},
             ],
-            generation_config={"max_output_tokens": 24000},
+            generation_config={"max_output_tokens": 9000},
         )
     except Exception as exc:  # noqa: BLE001
         raise _explain(exc)
@@ -569,6 +736,42 @@ def request_note(file_obj):
     if not raw.strip():
         raise GeminiError("Gemini رجّع رد فاضي. جرّب تاني.")
     return parse_note_json(raw), raw
+
+
+TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً زي ما اتقال بالظبط، بالعربي المصري والمصطلحات الإنجليزي زي ما هي.
+- اكتب الكلام في فقرات قصيرة، كل فقرة فكرة.
+- متلخصش ومتضيفش أي حاجة من عندك، ومتحذفش معلومة.
+- لو كلمة مش واضحة اكتب [مش واضح] مكانها.
+- ارجع النص بس من غير أي مقدمة.
+"""
+
+
+def request_transcript(file_obj):
+    """تفريغ حرفي سريع، بيشتغل بالتوازي مع المذكرة الطبية."""
+    client = get_client()
+    try:
+        interaction = client.interactions.create(
+            model=GEMINI_MODEL,
+            input=[
+                {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
+                {"type": "text", "text": TRANSCRIPT_PROMPT},
+            ],
+            generation_config={"max_output_tokens": 16000},
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _explain(exc)
+    return (interaction.output_text or "").strip()
+
+
+def build_transcript_pdf(text, title, out_path):
+    setup_fonts()
+    doc = NotePDF(out_path, title or "التفريغ الحرفي", "تفريغ حرفي من تسجيل المحاضرة")
+    for para in re.split(r"\n\s*\n", text or ""):
+        para = para.strip()
+        if para:
+            doc.bullet(para.replace("\n", " "))
+    doc.close()
+    return out_path
 
 
 def delete_file(file_obj):
@@ -599,9 +802,9 @@ def fallback_note(raw):
     lines = [l.strip(" -•\t") for l in raw.splitlines()]
     points = [l for l in lines if len(l) > 25][:40]
     return {
-        "title": "مذكرة محاضرة",
+        "title": "Lecture Note",
         "summary": [],
-        "sections": [{"heading": "المذكرة (نص خام، الموديل مارجّعش JSON منظم)", "points": points}],
+        "sections": [{"heading": "Lecture Notes", "points": points}],
         "stressed": [],
         "exam_takeaways": [],
     }
@@ -624,8 +827,8 @@ SUPPORTED = {
 
 WELCOME = (
     "أهلاً 👋\n\n"
-    "ابعتلي تسجيل المحاضرة وأنا أرجّعلك مذكرة PDF عربية مرتّبة: "
-    "عنوان، أقسام، النقاط المهمة، وتوقيت اللي الدكتور أكد عليه.\n\n"
+    "ابعتلي تسجيل المحاضرة وأنا أرجّعلك مذكرة PDF إنجليزية مرتّبة: "
+    "أقسام مرقمة، بوكسات MCQ POINT، وImportant Notes في الآخر.\n\n"
     "• الصيغ: mp3 / m4a / wav / ogg / oga / opus / aac / flac / aiff / webm\n"
     "• أقصى حجم: ٢٠ ميجا (ده حد تليجرام نفسه للبوتات)\n"
     "• التسجيل الأكبر من ٢٠ ميجا: ارفعه على جوجل درايف وابعتي اللينك (خلي المشاركة «أي حد معاه اللينك»)\n\n"
@@ -671,9 +874,12 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir)
     async with JOB_LOCK:
         await status.edit_text("⬆️ بنرفع الملف على Gemini...")
         file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
-        await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة... (المحاضرة الطويلة بتاخد دقايق)")
+        await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة...")
         try:
-            note, raw = await asyncio.to_thread(request_note, file_obj)
+            (note, raw), transcript = await asyncio.gather(
+                asyncio.to_thread(request_note, file_obj),
+                asyncio.to_thread(request_transcript, file_obj),
+            )
         finally:
             await asyncio.to_thread(delete_file, file_obj)
         await status.edit_text("📝 بيرتّب المذكرة في PDF...")
@@ -681,13 +887,24 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir)
         pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
         meta = {"filename": name, "duration": duration}
         await asyncio.to_thread(build_note_pdf, note, meta, pdf_path)
+    transcript_path = os.path.join(workdir, f"{safe or 'lecture'}-transcript.pdf")
+    if transcript:
+        await asyncio.to_thread(build_transcript_pdf, transcript,
+                                note.get("title") or "التفريغ الحرفي", transcript_path)
     with open(pdf_path, "rb") as fh:
         await msg.reply_document(
             document=fh,
             filename=os.path.basename(pdf_path),
-            caption="✅ المذكرة جاهزة. النقاط الملوّنة هي اللي الدكتور أكد عليها.",
+            caption="✅ التلخيص الطبي جاهز. بوكسات MCQ POINT هي أهم نقاط الامتحان.",
         )
-    await status.edit_text("✅ خلصت. المذكرة فوق 👆")
+    if transcript and os.path.exists(transcript_path):
+        with open(transcript_path, "rb") as fh:
+            await msg.reply_document(
+                document=fh,
+                filename=os.path.basename(transcript_path),
+                caption="✅ التفريغ الحرفي للمحاضرة.",
+            )
+    await status.edit_text("✅ خلصت. الملفين فوق 👆")
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -742,7 +959,12 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
                or Path(getattr(tg_file, "file_path", "") or "").suffix.lower()
                or ".mp3")
         audio_path = os.path.join(workdir, "lecture" + ext)
-        await tg_file.download_to_drive(custom_path=audio_path)
+        local_path = getattr(tg_file, "file_path", "") or ""
+        if BOT_API_ROOT and os.path.isabs(local_path) and os.path.exists(local_path):
+            # السيرفر المحلي (--local) بيرجع مسار الملف على نفس الجهاز
+            shutil.copyfile(local_path, audio_path)
+        else:
+            await tg_file.download_to_drive(custom_path=audio_path)
 
         await _process_audio(msg, status, audio_path, mime, name, duration, workdir)
 
@@ -857,7 +1079,12 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_app():
-    app = Application.builder().token(BOT_TOKEN).build()
+    builder = Application.builder().token(BOT_TOKEN)
+    if BOT_API_ROOT:
+        builder = (builder.base_url(f"{BOT_API_ROOT}/bot")
+                          .base_file_url(f"{BOT_API_ROOT}/file/bot")
+                          .local_mode(True))
+    app = builder.build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -913,34 +1140,29 @@ async def _run(app):
 # ============================================================
 
 SAMPLE_NOTE = {
-    "title": "Drugs used in Parkinsonism | أدوية الباركنسون",
-    "summary": [
-        "الباركنسون نقص دوبامين في الـ striatum بسبب موت خلايا substantia nigra.",
-        "الـ levodopa لسه الأساس، وبيتاخد مع carbidopa عشان يقلل التكسير في الطرف.",
-        "الـ D2 agonists بديل أول في المرضى الصغيرين وفي تقلبات الـ levodopa.",
-    ],
+    "title": "Pharmacology of Antipsychotic Agents",
     "sections": [
-        {"heading": "١. الفكرة الأساسية", "points": [
-            {"text": "موت خلايا substantia nigra pars compacta بيقلل الدوبامين في الـ striatum.", "important": False},
-            {"text": "الأعراض بتظهر لما يفقد أكتر من ٨٠٪ من الدوبامين.", "important": True},
+        {"heading": "Pathophysiology of Psychosis", "subsections": [
+            {"heading": "Dopamine Theory", "points": [
+                {"text": "**Psychosis** is a loss of reality, with **hallucinations** and **delusions** as core features."},
+                {"text": "Increased **dopamine** in the **mesolimbic pathway** causes positive symptoms."},
+                {"text": "Decreased **dopamine** in the **mesocortical pathway** causes negative symptoms."},
+            ], "mcq_points": [
+                "Positive symptoms of schizophrenia are due to increased **dopamine** activity in the **mesolimbic pathway**.",
+            ]},
         ]},
-        {"heading": "٢. الأدوية", "points": [
-            {"text": "levodopa + carbidopa هو الـ gold standard.", "important": False},
-            {"text": "carbidopa peripheral decarboxylase inhibitor ومش بتعدي الـ blood brain barrier.", "important": True},
-            {"text": "entacapone بيقفل الـ COMT فبيطوّل عمر الـ levodopa ويقلل الـ wearing off.", "important": False},
-            {"text": "benztropine و trihexyphenidyl: anticholinergics، الأقوى في الـ resting tremor.", "important": False},
+        {"heading": "Antipsychotic Pharmacotherapy", "subsections": [
+            {"heading": "Typical Antipsychotics", "points": [
+                {"text": "Examples: **haloperidol** and **chlorpromazine**."},
+                {"text": "They mainly block **D2 dopamine receptors** and treat positive symptoms."},
+            ], "mcq_points": [
+                "Typical antipsychotics act mainly by blocking **D2 receptors**.",
+            ]},
         ]},
     ],
-    "stressed": [
-        {"timestamp": "00:12:30", "text": "carbidopa مش بتعدي الـ BBB، ودي نقطة سؤال شائع."},
-        {"timestamp": "00:31:05", "text": "الـ on-off phenomenon بتحصل مع الاستخدام الطويل للـ levodopa."},
-        {"timestamp": "00:44:12", "text": "الـ anticholinergic أفضل اختيار للرعاش في المريض الصغير في السن."},
-    ],
-    "exam_takeaways": [
-        "carbidopa = peripheral decarboxylase inhibitor، مش central.",
-        "reserpine و alpha-methyldopa و metyrosine كلهم بيوحّشوا الباركنسون.",
-        "الرعاش بيستجيب للـ anticholinergics أكتر من الـ levodopa.",
-        "الـ on-off = تقلبات حركية مع الاستخدام الطويل للـ levodopa.",
+    "important_notes": [
+        "Mesolimbic dopamine excess causes positive symptoms.",
+        "Typical antipsychotics block **D2 receptors**.",
     ],
 }
 
