@@ -1055,7 +1055,12 @@ async def _process_inner(msg, status, audio_path, mime, name, duration, workdir,
                     if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
                     if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset)
                     if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
-                    return dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
+                    try:
+                        res = await asyncio.wait_for(asyncio.gather(*jobs.values()), timeout=420)
+                    except asyncio.TimeoutError:
+                        raise RuntimeError("Gemini طول قوي في جزء من المحاضرة، ابعت تاني وهيشتغل")
+                    print(f"[bot] جزء خلص ({cp})", flush=True)
+                    return dict(zip(jobs.keys(), res))
                 finally:
                     await asyncio.to_thread(delete_file, file_obj)
         all_results = await asyncio.gather(*[_one_chunk(cp, off) for cp, off in chunks])
