@@ -584,6 +584,8 @@ def _render(note, meta, path, total):
                     txt = str(pt.get("text") if isinstance(pt, dict) else pt).strip()
                     if txt:
                         doc.paragraph(txt, bullet=True)
+                if str(sub.get("visual") or "").strip():
+                    doc.mcq_box("VISUAL: " + str(sub["visual"]).strip())
                 for m in (sub.get("mcq_points") or [])[:4]:
                     if str(m).strip():
                         doc.mcq_box(str(m).strip())
@@ -632,7 +634,7 @@ from google.genai import types as genai_types
 SYSTEM_PROMPT = (
     "You are a study assistant for an Egyptian pharmacy student. You listen to a university "
     "lecture recording (Egyptian Arabic mixed with English medical terms) and produce a clean "
-    "English lecture note ready for the exam. Organize only what was actually said. Never invent "
+    "English lecture note ready for the exam. Explain concepts professionally and clearly so the student truly understands, reorganizing and clarifying what was said (not copying the lecturer's words). Never invent "
     "facts, drug names, numbers, or mechanisms that were not in the recording. If something is "
     "unclear in the audio, leave it out."
 )
@@ -652,7 +654,8 @@ Return JSON only (nothing before or after it), exactly in this shape:
           "points": [
             {"text": "One clear study point. Mark key terms like **dopamine** with double asterisks."}
           ],
-          "mcq_points": ["The single most exam-testable fact of this subsection, as one complete sentence."]
+          "mcq_points": ["The single most exam-testable fact of this subsection, as one complete sentence."],
+          "visual": "A one-line flow diagram using arrows, e.g. Drug -> receptor blocked -> effect -> side effect"
         }
       ]
     }
@@ -914,34 +917,47 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 PENDING_CHOICES = {}
 
-async def _ask_choices(msg, user_id):
+async def _ask_choices(msg, user_id, remaining=None):
+    remaining = remaining or {"medical", "transcript", "questions"}
     fut = asyncio.get_running_loop().create_future()
     PENDING_CHOICES[user_id] = fut
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🩺 تفريغ طبي", callback_data="mode:medical"),
-         InlineKeyboardButton("📝 تفريغ حرفي", callback_data="mode:transcript")],
-        [InlineKeyboardButton("❓ الأسئلة المهمة", callback_data="mode:questions"),
-         InlineKeyboardButton("🔥 الكل", callback_data="mode:all")],
-    ])
-    await msg.reply_text("وصل الريك ✅ عايز أطلعلك إيه؟", reply_markup=kb)
+    labels = {"medical": "🩺 تفريغ طبي", "transcript": "📝 تفريغ حرفي", "questions": "❓ الأسئلة المهمة"}
+    row = [InlineKeyboardButton(labels[m], callback_data=f"mode:{m}") for m in ("medical", "transcript", "questions") if m in remaining]
+    rows = [row[i:i+2] for i in range(0, len(row), 2)]
+    if len(remaining) > 1:
+        rows.append([InlineKeyboardButton("🔥 الكل", callback_data="mode:all")])
+    rows.append([InlineKeyboardButton("✅ خلصت كده", callback_data="mode:done")])
+    await msg.reply_text("عايز أطلعلك إيه؟ اختار واحد، وبعد ما يخلص تقدر تختار اللي بعده.", reply_markup=InlineKeyboardMarkup(rows))
     try:
         return await asyncio.wait_for(fut, timeout=900)
     except asyncio.TimeoutError:
-        return {"medical", "transcript", "questions"}
+        return set()
     finally:
         PENDING_CHOICES.pop(user_id, None)
+
+async def _choose_and_process(msg, status, audio_path, mime, name, duration, workdir, user_id):
+    remaining = {"medical", "transcript", "questions"}
+    while remaining:
+        modes = await _ask_choices(msg, user_id, remaining)
+        if not modes:
+            break
+        modes &= remaining
+        await _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes)
+        remaining -= modes
+        if remaining:
+            await msg.reply_text("تمام، اللي فاضل تقدر تختاره دلوقتي 👇")
 
 async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     mode = (q.data or "").split(":", 1)[-1]
-    modes = {"medical", "transcript", "questions"} if mode == "all" else {mode}
+    modes = {"medical", "transcript", "questions"} if mode == "all" else (set() if mode == "done" else {mode})
     fut = PENDING_CHOICES.get(update.effective_user.id)
     if fut and not fut.done():
         fut.set_result(modes)
-        await q.edit_message_text("تمام، بشتغل على اختيارك ⏳")
+        await q.message.reply_text("تمام، بشتغل على اختيارك ⏳")
     else:
-        await q.edit_message_text("الاختيار ده انتهى، ابعت الريك تاني.")
+        await q.message.reply_text("الاختيار ده انتهى، ابعت الريك تاني.")
 
 
 async def _progress(status, stop):
@@ -1075,8 +1091,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await tg_file.download_to_drive(custom_path=audio_path)
 
-        modes = await _ask_choices(msg, user_id)
-        await _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes)
+        await _choose_and_process(msg, status, audio_path, mime, name, duration, workdir, user_id)
 
     except GeminiError as exc:
         if status:
@@ -1160,8 +1175,7 @@ async def handle_drive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(
                 "الملف اللي في اللينك مش صوت مدعوم. الصيغ: mp3 / m4a / wav / ogg / opus / aac / flac.")
             return
-        modes = await _ask_choices(msg, user_id)
-        await _process_audio(msg, status, audio_path, mime, name, 0, workdir, modes)
+        await _choose_and_process(msg, status, audio_path, mime, name, 0, workdir, user_id)
     except (ValueError, GeminiError) as exc:
         if status:
             await status.edit_text(f"⚠️ {exc}")
