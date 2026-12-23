@@ -776,8 +776,39 @@ def _create_interaction(client, models=None, **kwargs):
     raise last
 
 
-def request_note(file_obj):
+GROQ_API_KEY = cfg("GROQ_API_KEY")
+
+def _groq_transcribe(path):
+    import requests
+    with open(path, "rb") as fh:
+        r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (os.path.basename(path), fh, "audio/mpeg")},
+            data={"model": "whisper-large-v3-turbo", "response_format": "text"},
+            timeout=300)
+    r.raise_for_status()
+    return r.text.strip()
+
+def _groq_chat(system, user, max_tokens=12000):
+    import requests
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+        json={"model": "llama-3.3-70b-versatile", "max_tokens": max_tokens,
+              "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
+        timeout=300)
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"]
+
+
+def request_note(file_obj, chunk_path=None):
     """يطلب المذكرة من Gemini ويرجّع (dict, النص الخام)."""
+    if GROQ_API_KEY and chunk_path:
+        try:
+            text = _groq_transcribe(chunk_path)
+            raw = _groq_chat(SYSTEM_PROMPT, USER_PROMPT + "\n\nLecture transcript:\n" + text, 14000)
+            return parse_note_json(raw), raw
+        except Exception as exc:
+            print("[groq] note failed, fallback Gemini", exc)
     client = get_client()
     try:
         interaction = _create_interaction(
@@ -807,8 +838,13 @@ TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً بالظبط ز
 """
 
 
-def request_transcript(file_obj, offset_min=0):
+def request_transcript(file_obj, offset_min=0, chunk_path=None):
     """تفريغ حرفي سريع، بيشتغل بالتوازي مع المذكرة الطبية."""
+    if GROQ_API_KEY and chunk_path:
+        try:
+            return _groq_transcribe(chunk_path)
+        except Exception as exc:
+            print("[groq] transcript failed, fallback Gemini", exc)
     client = get_client()
     try:
         interaction = _create_interaction(
@@ -831,7 +867,13 @@ QUESTIONS_PROMPT = """اسمع المحاضرة وطلّع كل الأسئلة �
 - ارجع النص بس.
 """
 
-def request_questions(file_obj):
+def request_questions(file_obj, chunk_path=None):
+    if GROQ_API_KEY and chunk_path:
+        try:
+            text = _groq_transcribe(chunk_path)
+            return _groq_chat("You extract exam questions from lecture transcripts.", QUESTIONS_PROMPT + "\n\nLecture transcript:\n" + text, 9000).strip()
+        except Exception as exc:
+            print("[groq] questions failed, fallback Gemini", exc)
     client = get_client()
     try:
         interaction = _create_interaction(client, models=["gemini-3.6-flash", "gemini-3.8-flash", GEMINI_MODEL], input=[
@@ -1052,9 +1094,9 @@ async def _process_inner(msg, status, audio_path, mime, name, duration, workdir,
                 file_obj = await asyncio.to_thread(upload_audio, cp, "audio/mpeg" if cp.endswith(".mp3") else mime, name or "lecture")
                 try:
                     jobs = {}
-                    if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
-                    if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset)
-                    if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
+                    if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj, cp)
+                    if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset, cp)
+                    if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj, cp)
                     try:
                         res = await asyncio.wait_for(asyncio.gather(*jobs.values()), timeout=420)
                     except asyncio.TimeoutError:
@@ -1062,7 +1104,8 @@ async def _process_inner(msg, status, audio_path, mime, name, duration, workdir,
                     print(f"[bot] جزء خلص ({cp})", flush=True)
                     return dict(zip(jobs.keys(), res))
                 finally:
-                    await asyncio.to_thread(delete_file, file_obj)
+                    
+                    if file_obj: await asyncio.to_thread(delete_file, file_obj)
         all_results = await asyncio.gather(*[_one_chunk(cp, off) for cp, off in chunks])
         for results in all_results:
             if "note" in results:
