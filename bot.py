@@ -628,7 +628,7 @@ WELCOME = (
     "عنوان، أقسام، النقاط المهمة، وتوقيت اللي الدكتور أكد عليه.\n\n"
     "• الصيغ: mp3 / m4a / wav / ogg / oga / opus / aac / flac / aiff / webm\n"
     "• أقصى حجم: ٢٠ ميجا (ده حد تليجرام نفسه للبوتات)\n"
-    "• التسجيل الطويل: ابعته mp3 بجودة أقل أو قسّمه جزئين\n\n"
+    "• التسجيل الأكبر من ٢٠ ميجا: ارفعه على جوجل درايف وابعتي اللينك (خلي المشاركة «أي حد معاه اللينك»)\n\n"
     "ابعت الملف وأنا أبدأ على طول."
 )
 
@@ -664,6 +664,32 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"chat id: {update.effective_chat.id}")
 
 
+async def _process_audio(msg, status, audio_path, mime, name, duration, workdir):
+    if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
+        await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
+        return
+    async with JOB_LOCK:
+        await status.edit_text("⬆️ بنرفع الملف على Gemini...")
+        file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
+        await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة... (المحاضرة الطويلة بتاخد دقايق)")
+        try:
+            note, raw = await asyncio.to_thread(request_note, file_obj)
+        finally:
+            await asyncio.to_thread(delete_file, file_obj)
+        await status.edit_text("📝 بيرتّب المذكرة في PDF...")
+        safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
+        pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
+        meta = {"filename": name, "duration": duration}
+        await asyncio.to_thread(build_note_pdf, note, meta, pdf_path)
+    with open(pdf_path, "rb") as fh:
+        await msg.reply_document(
+            document=fh,
+            filename=os.path.basename(pdf_path),
+            caption="✅ المذكرة جاهزة. النقاط الملوّنة هي اللي الدكتور أكد عليها.",
+        )
+    await status.edit_text("✅ خلصت. المذكرة فوق 👆")
+
+
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     media = msg.audio or msg.voice or msg.document
@@ -681,8 +707,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(
             f"الملف حجمه {size / 1048576:.1f} ميجا، وتليجرام مش بيسمح للبوت ينزّل أكتر من "
             f"{MAX_TELEGRAM_MB} ميجا.\n\n"
-            "الحل: قلّل جودة التسجيل (mp3 64kbps كفاية للتفريغ)، أو قسّمه جزئين "
-            "وابعتهملي ورا بعض."
+            "الحل: ارفع الملف على جوجل درايف وابعتي اللينك (المشاركة: أي حد معاه اللينك)، "
+            "أو قلّل جودة التسجيل (mp3 64kbps كفاية للتفريغ)."
         )
         return
 
@@ -718,33 +744,7 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         audio_path = os.path.join(workdir, "lecture" + ext)
         await tg_file.download_to_drive(custom_path=audio_path)
 
-        if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
-            await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
-            return
-
-        async with JOB_LOCK:
-            await status.edit_text("⬆️ بنرفع الملف على Gemini...")
-            file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
-
-            await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة... (المحاضرة الطويلة بتاخد دقايق)")
-            try:
-                note, raw = await asyncio.to_thread(request_note, file_obj)
-            finally:
-                await asyncio.to_thread(delete_file, file_obj)
-
-            await status.edit_text("📝 بيرتّب المذكرة في PDF...")
-            safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
-            pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
-            meta = {"filename": name, "duration": duration}
-            await asyncio.to_thread(build_note_pdf, note, meta, pdf_path)
-
-        with open(pdf_path, "rb") as fh:
-            await msg.reply_document(
-                document=fh,
-                filename=os.path.basename(pdf_path),
-                caption="✅ المذكرة جاهزة. النقاط الملوّنة هي اللي الدكتور أكد عليها.",
-            )
-        await status.edit_text("✅ خلصت. المذكرة فوق 👆")
+        await _process_audio(msg, status, audio_path, mime, name, duration, workdir)
 
     except GeminiError as exc:
         if status:
@@ -758,6 +758,89 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for p in Path(workdir).glob("*"):
             try:
                 p.unlink()
+            except OSError:
+                pass
+        try:
+            os.rmdir(workdir)
+        except OSError:
+            pass
+
+
+# ---- لينكات جوجل درايف (للمحاضرات الأكبر من حد تليجرام) ----
+DRIVE_ID_RE = re.compile(
+    r"(?:drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:[^#]*&)?id=)|docs\.google\.com/[^/]+/d/)([A-Za-z0-9_-]{10,})")
+MAX_DRIVE_MB = 500
+
+
+def _download_drive(file_id, workdir):
+    """ينزّل ملف درايف عام (أي حد معاه اللينك). يرجّع (path, filename)."""
+    import http.cookiejar
+    import urllib.parse
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+    url = ("https://drive.usercontent.google.com/download?id=" + file_id
+           + "&export=download&confirm=t")
+    resp = opener.open(url, timeout=120)
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if "text/html" in ctype:
+        raise ValueError("اللينك مش عام أو الملف مش متاح للتنزيل. "
+                         "خلي المشاركة في درايف «أي حد معاه اللينك» وحاول تاني.")
+    disp = resp.headers.get("Content-Disposition") or ""
+    m = re.search(r"filename\*=UTF-8''([^;]+)", disp) or re.search(r'filename="([^"]+)"', disp)
+    filename = urllib.parse.unquote(m.group(1)) if m else "lecture.mp3"
+    ext = Path(filename).suffix.lower() or ".mp3"
+    path = os.path.join(workdir, "lecture" + ext)
+    total = 0
+    with open(path, "wb") as fh:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_DRIVE_MB * 1024 * 1024:
+                raise ValueError(f"الملف أكبر من {MAX_DRIVE_MB} ميجا، قسّمه جزئين.")
+            fh.write(chunk)
+    return path, filename, ctype
+
+
+async def handle_drive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    m = DRIVE_ID_RE.search(msg.text or "")
+    if not m:
+        await msg.reply_text(
+            "ابعتلي تسجيل المحاضرة صوت، أو لينك جوجل درايف للملف "
+            "(المشاركة: أي حد معاه اللينك) لو أكبر من ٢٠ ميجا.")
+        return
+    user_id = update.effective_user.id
+    if user_id in BUSY_USERS:
+        await msg.reply_text("عندك محاضرة بتتعالج دلوقتي. استنى تخلص وأنا أبدأ في اللي بعدها.")
+        return
+    BUSY_USERS.add(user_id)
+    workdir = tempfile.mkdtemp(prefix="lecture_")
+    status = None
+    try:
+        status = await msg.reply_text("⏳ بننزّل المحاضرة من جوجل درايف...")
+        audio_path, name, ctype = await asyncio.to_thread(
+            _download_drive, m.group(1), workdir)
+        mime = _pick_mime(name, ctype)
+        if mime is None:
+            await status.edit_text(
+                "الملف اللي في اللينك مش صوت مدعوم. الصيغ: mp3 / m4a / wav / ogg / opus / aac / flac.")
+            return
+        await _process_audio(msg, status, audio_path, mime, name, 0, workdir)
+    except (ValueError, GeminiError) as exc:
+        if status:
+            await status.edit_text(f"⚠️ {exc}")
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        if status:
+            await status.edit_text(f"⚠️ حصلت مشكلة في التنزيل من درايف: {str(exc)[:200]}")
+    finally:
+        BUSY_USERS.discard(user_id)
+        for fp in Path(workdir).glob("*"):
+            try:
+                fp.unlink()
             except OSError:
                 pass
         try:
@@ -781,6 +864,7 @@ def build_app():
     app.add_handler(MessageHandler(
         filters.AUDIO | filters.VOICE | filters.Document.ALL, handle_media))
     app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, handle_video))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_drive_link))
     return app
 
 
