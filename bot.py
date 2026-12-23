@@ -410,12 +410,21 @@ def _rich_words(text):
     return tokens
 
 
+def _word_font(word, bold):
+    if re.search(r"[\u0600-\u06FF]", word):
+        setup_fonts()
+        return FONT_B if bold else FONT
+    return EN_FONT_B if bold else EN_FONT
+
+def _word_disp(word):
+    return shape(word) if re.search(r"[\u0600-\u06FF]", word) else word
+
+
 def _rich_lines(text, size, max_w):
     lines, cur, cur_w = [], [], 0.0
     space = pdfmetrics.stringWidth(" ", EN_FONT, size)
     for word, bold in _rich_words(text):
-        font = EN_FONT_B if bold else EN_FONT
-        w = pdfmetrics.stringWidth(word, font, size)
+        w = pdfmetrics.stringWidth(_word_disp(word), _word_font(word, bold), size)
         add = w if not cur else space + w
         if cur and cur_w + add > max_w:
             lines.append(cur)
@@ -469,13 +478,13 @@ class EnglishNotePDF:
 
     def _draw_rich(self, line, x, y, size, center=False, force_bold=False):
         space = pdfmetrics.stringWidth(" ", EN_FONT, size)
-        widths = [pdfmetrics.stringWidth(w, EN_FONT_B if (b or force_bold) else EN_FONT, size)
+        widths = [pdfmetrics.stringWidth(_word_disp(w), _word_font(w, b or force_bold), size)
                   for w, b in line]
         total = sum(widths) + space * max(0, len(line) - 1)
         cx = x - total / 2 if center else x
         for (word, bold), w in zip(line, widths):
-            self.c.setFont(EN_FONT_B if (bold or force_bold) else EN_FONT, size)
-            self.c.drawString(cx, y, word)
+            self.c.setFont(_word_font(word, bold or force_bold), size)
+            self.c.drawString(cx, y, _word_disp(word))
             cx += w + space
 
     def _ensure(self, h):
@@ -660,7 +669,7 @@ Rules you must follow:
 - Use ONLY what the lecturer actually said. Do not add outside knowledge, do not invent numbers, doses, drug names or classifications that were not mentioned.
 - If the lecturer stressed or repeated something, make sure it appears in mcq_points and important_notes.
 
-Make it highly professional: precise medical terminology, mechanism -> effect -> clinical relevance chains, comparisons between similar drugs/classes as separate points, doses/numbers exactly as stated, and a short 'Clinical Pearl' style point where the lecturer gave a practical tip. Never add facts not in the recording.
+Make it highly professional: precise medical terminology, mechanism -> effect -> clinical relevance chains, comparisons between similar drugs/classes as separate points, doses/numbers exactly as stated, and a short 'Clinical Pearl' style point where the lecturer gave a practical tip. Never add facts not in the recording. After each key English medical term, add a short Arabic explanation in parentheses, e.g. **Dopamine** (الدوبامين: ناقل عصبي). Mark every point the lecturer emphasized or said will come in the exam inside mcq_points.
 """
 
 _client = None
@@ -781,6 +790,24 @@ def request_transcript(file_obj):
     return (interaction.output_text or "").strip()
 
 
+QUESTIONS_PROMPT = """اسمع المحاضرة وطلّع كل الأسئلة المهمة اللي الدكتور أكد عليها أو قال إنها مهمة أو جاية في الامتحان.
+- اكتب كل سؤال بالإنجليزي بصيغة امتحان (MCQ لو ينفع) مع الإجابة الصحيحة وشرح قصير بالعربي تحتها.
+- رتّب الأسئلة حسب ترتيب المحاضرة، ورقّمها.
+- متخترعش أسئلة من بره المحاضرة؛ بس اللي الدكتور أكد عليه أو كرره أو قال مهم/امتحان.
+- ارجع النص بس.
+"""
+
+def request_questions(file_obj):
+    client = get_client()
+    try:
+        interaction = _create_interaction(client, input=[
+            {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
+            {"type": "text", "text": QUESTIONS_PROMPT}], generation_config={"max_output_tokens": 9000})
+    except Exception as exc:
+        raise _explain(exc)
+    return (interaction.output_text or "").strip()
+
+
 def build_transcript_pdf(text, title, out_path):
     setup_fonts()
     doc = NotePDF(out_path, title or "التفريغ الحرفي", "تفريغ حرفي من تسجيل المحاضرة")
@@ -832,8 +859,8 @@ def fallback_note(raw):
 #  تليجرام
 # ============================================================
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import CallbackQueryHandler, Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 # الصيغ اللي Gemini بيقبلها (من دوكيومنتيشن Audio understanding)
 SUPPORTED = {
@@ -885,7 +912,40 @@ async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"chat id: {update.effective_chat.id}")
 
 
-async def _process_audio(msg, status, audio_path, mime, name, duration, workdir):
+PENDING_CHOICES = {}
+
+async def _ask_choices(msg, user_id):
+    fut = asyncio.get_running_loop().create_future()
+    PENDING_CHOICES[user_id] = fut
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🩺 تفريغ طبي", callback_data="mode:medical"),
+         InlineKeyboardButton("📝 تفريغ حرفي", callback_data="mode:transcript")],
+        [InlineKeyboardButton("❓ الأسئلة المهمة", callback_data="mode:questions"),
+         InlineKeyboardButton("🔥 الكل", callback_data="mode:all")],
+    ])
+    await msg.reply_text("وصل الريك ✅ عايز أطلعلك إيه؟", reply_markup=kb)
+    try:
+        return await asyncio.wait_for(fut, timeout=900)
+    except asyncio.TimeoutError:
+        return {"medical", "transcript", "questions"}
+    finally:
+        PENDING_CHOICES.pop(user_id, None)
+
+async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    mode = (q.data or "").split(":", 1)[-1]
+    modes = {"medical", "transcript", "questions"} if mode == "all" else {mode}
+    fut = PENDING_CHOICES.get(update.effective_user.id)
+    if fut and not fut.done():
+        fut.set_result(modes)
+        await q.edit_message_text("تمام، بشتغل على اختيارك ⏳")
+    else:
+        await q.edit_message_text("الاختيار ده انتهى، ابعت الريك تاني.")
+
+
+async def _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes=None):
+    modes = modes or {"medical", "transcript"}
     if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
         await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
         return
@@ -894,13 +954,17 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir)
         file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
         await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة...")
         try:
-            (note, raw), transcript = await asyncio.gather(
-                asyncio.to_thread(request_note, file_obj),
-                asyncio.to_thread(request_transcript, file_obj),
-            )
+            jobs = {}
+            if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
+            if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj)
+            if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
+            results = dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
+            note, raw = results.get("note", ({"title": "Lecture"}, ""))
+            transcript = results.get("transcript", "")
+            questions = results.get("questions", "")
         finally:
             await asyncio.to_thread(delete_file, file_obj)
-        await status.edit_text("📝 بيرتّب المذكرة في PDF...")
+        await status.edit_text("📝 بيرتّب الملفات في PDF...")
         safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
         pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
         meta = {"filename": name, "duration": duration}
@@ -909,12 +973,16 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir)
     if transcript:
         await asyncio.to_thread(build_transcript_pdf, transcript,
                                 note.get("title") or "التفريغ الحرفي", transcript_path)
-    with open(pdf_path, "rb") as fh:
-        await msg.reply_document(
-            document=fh,
-            filename=os.path.basename(pdf_path),
-            caption="✅ التلخيص الطبي جاهز. بوكسات MCQ POINT هي أهم نقاط الامتحان.",
-        )
+    if "medical" in modes:
+        with open(pdf_path, "rb") as fh:
+            await msg.reply_document(document=fh, filename=os.path.basename(pdf_path),
+                caption="✅ التلخيص الطبي جاهز. بوكسات MCQ POINT هي أهم نقاط الامتحان.")
+    if questions:
+        qpath = os.path.join(workdir, f"{safe or 'lecture'}-questions.pdf")
+        await asyncio.to_thread(build_transcript_pdf, questions, "الأسئلة المهمة", qpath)
+        with open(qpath, "rb") as fh:
+            await msg.reply_document(document=fh, filename=os.path.basename(qpath),
+                caption="✅ الأسئلة المهمة اللي الدكتور أكد عليها.")
     if transcript and os.path.exists(transcript_path):
         with open(transcript_path, "rb") as fh:
             await msg.reply_document(
@@ -922,7 +990,7 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir)
                 filename=os.path.basename(transcript_path),
                 caption="✅ التفريغ الحرفي للمحاضرة.",
             )
-    await status.edit_text("✅ خلصت. الملفين فوق 👆")
+    await status.edit_text("✅ خلصت. الملفات فوق 👆")
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -984,7 +1052,8 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await tg_file.download_to_drive(custom_path=audio_path)
 
-        await _process_audio(msg, status, audio_path, mime, name, duration, workdir)
+        modes = await _ask_choices(msg, user_id)
+        await _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes)
 
     except GeminiError as exc:
         if status:
@@ -1068,7 +1137,8 @@ async def handle_drive_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(
                 "الملف اللي في اللينك مش صوت مدعوم. الصيغ: mp3 / m4a / wav / ogg / opus / aac / flac.")
             return
-        await _process_audio(msg, status, audio_path, mime, name, 0, workdir)
+        modes = await _ask_choices(msg, user_id)
+        await _process_audio(msg, status, audio_path, mime, name, 0, workdir, modes)
     except (ValueError, GeminiError) as exc:
         if status:
             await status.edit_text(f"⚠️ {exc}")
@@ -1104,6 +1174,7 @@ def build_app():
                           .local_mode(True))
     app = builder.build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CallbackQueryHandler(handle_choice, pattern=r"^mode:"))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(MessageHandler(
