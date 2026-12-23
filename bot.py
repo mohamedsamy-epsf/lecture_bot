@@ -1282,9 +1282,26 @@ def start_health_server(port):
     print(f"[health] بيسمع على بورت {port}")
 
 
+async def _set_profile(app):
+    try:
+        await app.bot.set_my_name(name="تفريغ ريكوردات المخروبه")
+        print("[bot] الاسم اتغير")
+    except Exception as exc:
+        print("[bot] تغيير الاسم فشل", exc)
+    photo = BASE_DIR / "profile.jpg"
+    if photo.exists():
+        try:
+            with open(photo, "rb") as fh:
+                await app.bot.set_my_profile_photo(photo=fh)
+            print("[bot] الصورة اتغيرت")
+        except Exception as exc:
+            print("[bot] تغيير الصورة فشل", exc)
+
+
 async def _run(app):
     await app.initialize()
     await app.start()
+    await _set_profile(app)
     await app.updater.start_polling(drop_pending_updates=True)
     print(f"[bot] شغال على موديل {GEMINI_MODEL}")
     port = os.getenv("PORT")
