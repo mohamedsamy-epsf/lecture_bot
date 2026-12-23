@@ -18,4 +18,4 @@ if [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ]; then
   done
   export BOT_API_ROOT="http://127.0.0.1:8081"
 fi
-exec python3 bot.py
+exec python3 -u bot.py
