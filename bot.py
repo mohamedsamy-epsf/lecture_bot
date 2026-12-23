@@ -1007,6 +1007,25 @@ async def _progress(status, stop, est_sec=180):
             pass
 
 
+def _split_audio(audio_path, workdir, chunk_sec=480):
+    import subprocess
+    try:
+        out = subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",audio_path], capture_output=True, text=True, timeout=60)
+        dur = float(out.stdout.strip() or 0)
+    except Exception:
+        dur = 0
+    if dur <= chunk_sec + 60:
+        return [(audio_path, 0)]
+    chunks, start, i = [], 0, 0
+    while start < dur:
+        cp = os.path.join(workdir, f"chunk{i}.mp3")
+        r = subprocess.run(["ffmpeg","-y","-v","error","-ss",str(start),"-t",str(chunk_sec),"-i",audio_path,"-vn","-ac","1","-ar","16000","-b:a","64k",cp], capture_output=True, timeout=600)
+        if r.returncode == 0 and os.path.exists(cp) and os.path.getsize(cp) > 1000:
+            chunks.append((cp, start // 60))
+        start += chunk_sec; i += 1
+    return chunks or [(audio_path, 0)]
+
+
 async def _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes=None):
     modes = modes or {"medical", "transcript"}
     if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
