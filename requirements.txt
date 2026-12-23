@@ -1,0 +1,5 @@
+python-telegram-bot>=22
+google-genai
+reportlab
+arabic-reshaper
+python-bidi

@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+بوت تليجرام: تسجيل محاضرة  ->  مذكرة PDF عربية منظمة.
+
+بيشتغل كده:
+  1) تبعتله ملف صوتي (mp3 / m4a / wav / ogg / oga / opus / aac / flac / aiff / webm).
+  2) الملف بيترفع على Gemini Files API.
+  3) Gemini يفرّغ المحاضرة ويطلع منها المذكرة (JSON).
+  4) البوت يرسم المذكرة PDF عربي RTL ويرجعهالك.
+
+التشغيل:
+  pip install -r requirements.txt
+  python bot.py
+
+الإعدادات: من متغيرات البيئة، أو من ملف config.env جنب الملف، أو من السطرين اللي تحت.
+"""
+
+import os
+import re
+import sys
+import json
+import time
+import signal
+import asyncio
+import tempfile
+import threading
+import traceback
+import datetime
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+# ============================================================
+#  عدّل السطرين دول (أو حط القيم في config.env أو في متغيرات البيئة)
+# ============================================================
+BOT_TOKEN = ""        # توكن البوت من BotFather
+GEMINI_API_KEY = ""   # المفتاح من Google AI Studio
+# ============================================================
+
+# الموديل. لو طلعلك خطأ 429 (الحد المجاني)، جرّب موديل تاني من اللي تحت.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# بدائل مجانية على الـ free tier وقت كتابة الملف:
+#   gemini-3.8-flash  |  gemini-3.6-flash  |  gemini-3.5-flash-lite  |  gemini-helium
+
+MAX_TELEGRAM_MB = 20          # أقصى حجم ملف البوت يقدر ينزّله من تليجرام
+MAX_UPLOAD_MB = 2000          # أقصى حجم ملف في Files API
+
+# ============================================================
+#  قراءة الإعدادات
+# ============================================================
+
+def _read_env_file():
+    """يقرأ config.env لو موجود (سطر لكل متغير: NAME=value)."""
+    data = {}
+    p = BASE_DIR / "config.env"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            data[k.strip()] = v.strip().strip('"').strip("'")
+    return data
+
+
+_ENV_FILE = _read_env_file()
+
+
+def cfg(name, default=""):
+    v = os.getenv(name)
+    if v and v.strip():
+        return v.strip()
+    if _ENV_FILE.get(name):
+        return _ENV_FILE[name]
+    return default
+
+
+BOT_TOKEN = cfg("BOT_TOKEN", BOT_TOKEN)
+GEMINI_API_KEY = cfg("GEMINI_API_KEY", GEMINI_API_KEY)
+GEMINI_MODEL = cfg("GEMINI_MODEL", GEMINI_MODEL)
+
+
+# ============================================================
+#  الخطوط + تجهيز العربي للطباعة
+# ============================================================
+
+FONT_DIR = BASE_DIR / "fonts"
+
+# Amiri من Google Fonts (مفتوح المصدر، بيغطي كل أشكال الحروف العربية)
+AMIRI_URLS = {
+    "Amiri-Regular.ttf": "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf",
+    "Amiri-Bold.ttf": "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf",
+}
+
+# خطوط موجودة أصلاً على لينكس/ماك/ويندوز، بنستخدمها لو موجودة قبل ما ننزّل أي حاجة
+SYSTEM_FONTS = {
+    "regular": [
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/amiri/Amiri-Regular.ttf",
+        "/System/Library/Fonts/Supplemental/GeezaPro.ttc",
+        "C:/Windows/Fonts/arial.ttf",
+    ],
+    "bold": [
+        "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/amiri/Amiri-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/GeezaProBold.ttc",
+        "C:/Windows/Fonts/arialbd.ttf",
+    ],
+}
+
+
+def _download_fonts():
+    FONT_DIR.mkdir(parents=True, exist_ok=True)
+    for name, url in AMIRI_URLS.items():
+        dest = FONT_DIR / name
+        if dest.exists() and dest.stat().st_size > 50000:
+            continue
+        print(f"[fonts] بننزّل {name} ...")
+        urllib.request.urlretrieve(url, dest)
+
+
+def _font_ok(path):
+    """هل الخط ده بيغطي العربي المتصل + الحروف اللاتينية؟ (Noto Naskh مثلاً مفيهوش لاتيني)."""
+    try:
+        from reportlab.pdfbase.ttfonts import TTFontFile
+        face = TTFontFile(path)
+        need = [ord(c) for c in "Dgkw0123456789:.,-()%|/"] + [0xFEDF, 0xFEE3, 0xFEFB]
+        return all(c in face.charToGlyph for c in need)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def resolve_fonts():
+    """يرجّع (مسار الخط العادي، مسار الخط العريض)، بيفضّل Amiri لأنه بيغطي لاتيني + عربي."""
+    pairs = [(str(FONT_DIR / "Amiri-Regular.ttf"), str(FONT_DIR / "Amiri-Bold.ttf"))]
+    pairs += list(zip(SYSTEM_FONTS["regular"], SYSTEM_FONTS["bold"]))
+    for reg, bold in pairs:
+        if os.path.exists(reg) and os.path.exists(bold) and _font_ok(reg) and _font_ok(bold):
+            return reg, bold
+    _download_fonts()
+    return str(FONT_DIR / "Amiri-Regular.ttf"), str(FONT_DIR / "Amiri-Bold.ttf")
+
+
+# ============================================================
+#  PDF عربي (RTL)
+# ============================================================
+# ملاحظة مهمة: ReportLab مابيعرفش يشكّل العربي لوحده. عشان كده بنعمل حاجتين:
+#   1) arabic_reshaper بيحوّل الحروف لأشكالها المتصلة (presentation forms).
+#   2) python-bidi بيرتّب السطر من اليمين للشمال.
+# ولازم الخط يكون فيه الـ presentation forms، عشان كده Amiri/Noto Naskh.
+
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
+import arabic_reshaper
+from bidi.algorithm import get_display
+
+PAGE_W, PAGE_H = A4
+MARGIN = 46
+BOTTOM = 60
+
+NAVY = (0.09, 0.20, 0.40)
+AMBER = (0.94, 0.65, 0.13)
+GREY = (0.42, 0.42, 0.42)
+INK = (0.13, 0.13, 0.13)
+
+FONT = "NoteFont"
+FONT_B = "NoteFontBold"
+_fonts_ready = False
+
+
+def setup_fonts():
+    """تسجيل الخطوط عند ReportLab (مرة واحدة)."""
+    global _fonts_ready
+    if _fonts_ready:
+        return
+    reg, bold = resolve_fonts()
+    pdfmetrics.registerFont(TTFont(FONT, reg))
+    pdfmetrics.registerFont(TTFont(FONT_B, bold))
+    _fonts_ready = True
+
+
+BAD_CHARS = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U00002B00-\U00002BFF"
+    "\U00002190-\U000021FF\U0000FFFD]")
+
+
+def clean_text(text):
+    """شيل الإيموجي والرموز اللي خط الـPDF مش بيغطيها (بتطلع مربعات)."""
+    return BAD_CHARS.sub("", "" if text is None else str(text))
+
+
+def shape(text, base="R"):
+    """تشكيل + ترتيب السطر. base='R' للعربي، و'L' للأرقام/الإنجليزي لوحده."""
+    text = clean_text(text)
+    if not text.strip():
+        return ""
+    return get_display(arabic_reshaper.reshape(text), base_dir=base)
+
+
+AR_DIGITS = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
+
+
+def ar_num(n):
+    """أرقام عربية-هندية."""
+    return str(n).translate(AR_DIGITS)
+
+
+def wrap_text(text, font, size, max_w):
+    """تقسيم النص لسطور بحيث كل سطر يدخل في العرض المتاح."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not text:
+        return []
+    words = text.split(" ")
+    lines, cur = [], ""
+    for w in words:
+        trial = (cur + " " + w).strip()
+        if pdfmetrics.stringWidth(shape(trial), font, size) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+WEEKDAYS_AR = ["الاتنين", "التلات", "الأربع", "الخميس", "الجمعة", "السبت", "الأحد"]
+MONTHS_AR = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+             "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
+
+
+def today_ar():
+    d = datetime.date.today()
+    return f"{WEEKDAYS_AR[d.weekday()]} {ar_num(d.day)} {MONTHS_AR[d.month - 1]} {ar_num(d.year)}"
+
+
+class NotePDF:
+    """بترسم المذكرة صفحة ورا صفحة، وبتفتح صفحة جديدة لوحدها لما المساحة تخلص."""
+
+    def __init__(self, path, title, subtitle, total_pages=None):
+        self.c = canvas.Canvas(str(path), pagesize=A4)
+        self.c.setTitle(title or "Lecture note")
+        self.path = path
+        self.title = title or "مذكرة محاضرة"
+        self.subtitle = subtitle or ""
+        self.total = total_pages
+        self.page = 0
+        self._new_page()
+
+    # ---------- إدارة الصفحات ----------
+    def _new_page(self):
+        if self.page:
+            self._footer()
+            self.c.showPage()
+        self.page += 1
+        self.y = PAGE_H - MARGIN
+        if self.page == 1:
+            self._header()
+
+    def _footer(self):
+        self.c.setFont(FONT, 8)
+        self.c.setFillColorRGB(*GREY)
+        txt = f"صفحة {ar_num(self.page)}" + (f" من {ar_num(self.total)}" if self.total else "")
+        self.c.drawCentredString(PAGE_W / 2, MARGIN - 16, shape(txt))
+
+    def _header(self):
+        c = self.c
+        c.setFillColorRGB(*NAVY)
+        c.rect(MARGIN, self.y - 36, PAGE_W - 2 * MARGIN, 36, fill=1, stroke=0)
+        size = 14
+        while size > 9 and pdfmetrics.stringWidth(shape(self.title), FONT_B, size) > PAGE_W - 2 * MARGIN - 20:
+            size -= 0.5
+        c.setFillColorRGB(1, 1, 1)
+        c.setFont(FONT_B, size)
+        c.drawRightString(PAGE_W - MARGIN - 10, self.y - 24, shape(self.title))
+        self.y -= 48
+        if self.subtitle:
+            c.setFillColorRGB(*GREY)
+            c.setFont(FONT, 9)
+            c.drawRightString(PAGE_W - MARGIN, self.y, shape(self.subtitle))
+            self.y -= 12
+        c.setStrokeColorRGB(0.85, 0.85, 0.85)
+        c.setLineWidth(0.8)
+        c.line(MARGIN, self.y, PAGE_W - MARGIN, self.y)
+        self.y -= 24
+
+    def _ensure(self, h):
+        if self.y - h < BOTTOM:
+            self._new_page()
+
+    # ---------- عناصر المذكرة ----------
+    def section(self, text):
+        self._ensure(56)
+        self.y -= 4
+        c = self.c
+        c.setFillColorRGB(*NAVY)
+        c.setFont(FONT_B, 12.5)
+        c.drawRightString(PAGE_W - MARGIN, self.y, shape(text))
+        w = pdfmetrics.stringWidth(shape(text), FONT_B, 12.5)
+        c.setStrokeColorRGB(*AMBER)
+        c.setLineWidth(2)
+        c.line(PAGE_W - MARGIN, self.y - 8, max(MARGIN, PAGE_W - MARGIN - w), self.y - 8)
+        self.y -= 24
+
+    def bullet(self, text, important=False, size=10.8):
+        font = FONT_B if important else FONT
+        max_w = PAGE_W - 2 * MARGIN - 22
+        lines = wrap_text(text, font, size, max_w)
+        if not lines:
+            return
+        lead = size * 1.55
+        h = len(lines) * lead + (8 if important else 2)
+        self._ensure(h)
+        c = self.c
+        if important:
+            c.setFillColorRGB(0.999, 0.965, 0.875)
+            c.roundRect(MARGIN, self.y - h + 6, PAGE_W - 2 * MARGIN, h, 3, fill=1, stroke=0)
+            c.setFillColorRGB(*AMBER)
+            c.rect(PAGE_W - MARGIN - 2.5, self.y - h + 6, 2.5, h, fill=1, stroke=0)
+        y = self.y - (4 if important else 0)
+        c.setFillColorRGB(*INK)
+        c.setFont(font, size)
+        for ln in lines:
+            c.drawRightString(PAGE_W - MARGIN - 14, y, shape(ln))
+            y -= lead
+        c.setFillColorRGB(*(AMBER if important else NAVY))
+        c.circle(PAGE_W - MARGIN - 6, self.y - 3.5, 1.9, fill=1, stroke=0)
+        self.y = y - (5 if important else 1)
+
+    def stressed_row(self, ts, text):
+        size = 10.3
+        ts_w = 54
+        max_w = PAGE_W - 2 * MARGIN - ts_w - 18
+        lines = wrap_text(text, FONT, size, max_w)
+        if not lines:
+            return
+        h = max(len(lines) * size * 1.5, 16) + 8
+        self._ensure(h)
+        c = self.c
+        c.setFillColorRGB(0.955, 0.965, 0.985)
+        c.rect(MARGIN, self.y - h + 6, PAGE_W - 2 * MARGIN, h, fill=1, stroke=0)
+        c.setFillColorRGB(*NAVY)
+        c.setFont(FONT_B, 8.6)
+        c.drawString(MARGIN + 7, self.y - 4, shape(ts or "", base="L"))
+        y = self.y - 2
+        c.setFillColorRGB(*INK)
+        c.setFont(FONT, size)
+        for ln in lines:
+            c.drawRightString(PAGE_W - MARGIN - 8, y, shape(ln))
+            y -= size * 1.5
+        self.y -= h + 3
+
+    def note_line(self, text):
+        """سطر صغير رمادي (زي سطر المصادر)."""
+        size = 8.6
+        lines = wrap_text(text, FONT, size, PAGE_W - 2 * MARGIN)
+        self._ensure(len(lines) * size * 1.5 + 8)
+        self.c.setFillColorRGB(*GREY)
+        self.c.setFont(FONT, size)
+        for ln in lines:
+            self.c.drawRightString(PAGE_W - MARGIN, self.y, shape(ln))
+            self.y -= size * 1.5
+
+    def close(self):
+        self._footer()
+        self.c.showPage()
+        self.c.save()
+        return self.page
+
+
+def fmt_duration(seconds):
+    """تحويل الثواني لنص عربي مفهوم."""
+    try:
+        seconds = int(seconds or 0)
+    except (TypeError, ValueError):
+        return ""
+    if seconds <= 0:
+        return ""
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"ساعة و{ar_num(m)} دقيقة" if m else f"{ar_num(h)} ساعة"
+    return f"{ar_num(m)} دقيقة"
+
+
+def _render(note, meta, path, total):
+    """يرسم المذكرة مرة واحدة، ويرجّع عدد الصفحات."""
+    title = note.get("title") or "مذكرة محاضرة"
+    parts = [today_ar()]
+    if meta.get("duration"):
+        parts.append(fmt_duration(meta["duration"]))
+    if meta.get("filename"):
+        parts.append(str(meta["filename"])[:60])
+    doc = NotePDF(path, title, "  |  ".join(p for p in parts if p), total)
+
+    summary = [str(x) for x in (note.get("summary") or []) if str(x).strip()]
+    if summary:
+        doc.section("الخلاصة السريعة")
+        for item in summary[:6]:
+            doc.bullet(item)
+
+    for sec in (note.get("sections") or [])[:14]:
+        if not isinstance(sec, dict):
+            continue
+        heading = str(sec.get("heading") or "").strip()
+        pts = sec.get("points") or []
+        if not heading or not pts:
+            continue
+        doc.section(heading)
+        for p in pts[:14]:
+            if isinstance(p, dict):
+                txt = str(p.get("text") or "").strip()
+                imp = bool(p.get("important"))
+            else:
+                txt, imp = str(p).strip(), False
+            if txt:
+                doc.bullet(txt, important=imp)
+
+    stressed = [s for s in (note.get("stressed") or []) if isinstance(s, dict)]
+    if stressed:
+        doc.section("اللي الدكتور أكد عليه")
+        for s in stressed[:12]:
+            doc.stressed_row(str(s.get("timestamp") or ""), str(s.get("text") or ""))
+
+    takeaways = [str(x) for x in (note.get("exam_takeaways") or []) if str(x).strip()]
+    if takeaways:
+        doc.section("نقاط بتحسم سؤال الامتحان")
+        for i, t in enumerate(takeaways[:8], 1):
+            doc.bullet(f"{ar_num(i)}. {t}", important=True)
+
+    doc.note_line("المذكرة دي متولّدة من تسجيل المحاضرة، راجعها مع المحاضرة الأصلية قبل الامتحان.")
+    return doc.close()
+
+
+def build_note_pdf(note, meta, out_path):
+    """مرحلتين: مرة عشان نعرف عدد الصفحات، ومرة عشان نكتب (صفحة ١ من ٣)."""
+    setup_fonts()
+    tmp = str(out_path) + ".count.pdf"
+    try:
+        pages = _render(note, meta, tmp, None)
+        _render(note, meta, out_path, pages)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return out_path
+
+
+# ============================================================
+#  Gemini: رفع الملف + طلب المذكرة
+# ============================================================
+
+from google import genai
+from google.genai import types as genai_types
+
+SYSTEM_PROMPT = (
+    "أنت مساعد مذاكرة لطالب صيدلة مصري. بتسمع تسجيل محاضرة جامعية بالعربي المصري "
+    "مخلوط بمصطلحات طبية بالإنجليزي، وبتطلع منه مذكرة مرتّبة جاهزة للامتحان. "
+    "مهمتك تنظيم اللي اتقال فعلاً، مش تأليف. لو حاجة مش واضحة في التسجيل، سيبها برّه."
+)
+
+USER_PROMPT = """فرّغ التسجيل ده واعملي منه مذكرة مذاكرة.
+
+رجّع JSON بس (من غير أي كلام قبله أو بعده) بالشكل ده بالظبط:
+
+{
+  "title": "عنوان المحاضرة (مصطلح إنجليزي لو موجود + عربي قصير)",
+  "summary": ["٣ إلى ٥ سطور: أهم اللي قاله"],
+  "sections": [
+    {
+      "heading": "عنوان القسم بالعربي",
+      "points": [
+        {"text": "نقطة قصيرة جاهزة للمذاكرة", "important": true}
+      ]
+    }
+  ],
+  "stressed": [
+    {"timestamp": "MM:SS", "text": "الحاجة اللي الدكتور أكد عليها أو قال إنها مهمة/هتيجي في الامتحان"}
+  ],
+  "exam_takeaways": ["٣ إلى ٦ سطور قصيرة بتحسم سؤال امتحان"]
+}
+
+قواعد لازم تلتزم بيها:
+- الخانة "text" جملة قصيرة واحدة، مش فقرة. المصطلح الطبي يفضل إنجليزي زي ما اتقال.
+- "important": true للنقطة اللي الدكتور شدّد عليها أو كررها.
+- "stressed": بس الحاجات اللي الدكتور قالها صريح إنها مهمة أو هتيجي في الامتحان أو كررها. لو مفيش، سيبها [] .
+- "timestamp": توقيت الحاجة في التسجيل بصيغة MM:SS أو HH:MM:SS.
+- من ٤ لـ ١٢ قسم، حسب طول المحاضرة. الأقسام اللي مالهاش محتوى في التسجيل ماتكتبهاش.
+- ماتضيفش معلومات من برّه التسجيل، ولا تخترع أرقام أو أسماء أدوية ما اتقالتش.
+- اللغة: عربي مصري بسيط + المصطلحات بالإنجليزي.
+"""
+
+_client = None
+
+
+def get_client():
+    global _client
+    if _client is None:
+        _client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=genai_types.HttpOptions(timeout=900_000),  # ١٥ دقيقة
+        )
+    return _client
+
+
+class GeminiError(Exception):
+    """خطأ في Gemini مع رسالة عربية جاهزة للمستخدم."""
+
+
+def _explain(exc):
+    """يحوّل استثناء Gemini لرسالة عربي مفهومة."""
+    msg = str(exc)
+    low = msg.lower()
+    if "429" in msg or "resource_exhausted" in low or "quota" in low:
+        return GeminiError(
+            "الحد المجاني بتاع Gemini خلص دلوقتي (٤٢٩).\n"
+            "استنى شوية وجرّب تاني، أو جرّب محاضرة أقصر، "
+            "أو غيّر الموديل من سطر GEMINI_MODEL."
+        )
+    if "api key" in low or "api_key" in low or "401" in msg or "permission" in low:
+        return GeminiError("مفتاح Gemini مش شغال. راجع GEMINI_API_KEY.")
+    if "invalid" in low and "model" in low:
+        return GeminiError(
+            f"اسم الموديل «{GEMINI_MODEL}» مش موجود أو مش متاح لحسابك. "
+            "غيّر GEMINI_MODEL لموديل تاني."
+        )
+    if "timeout" in low or "deadline" in low:
+        return GeminiError("الطلب خد وقت أطول من المسموح. جرّب تاني أو قسّم التسجيل جزئين.")
+    return GeminiError(f"مشكلة في Gemini: {msg[:300]}")
+
+
+def upload_audio(path, mime, display_name):
+    """يرفع الملف على Files API ويستنى لحد ما يبقى ACTIVE."""
+    client = get_client()
+    f = client.files.upload(
+        file=str(path),
+        config={"mime_type": mime, "display_name": (display_name or "lecture")[:60]},
+    )
+    for _ in range(90):
+        state = getattr(f.state, "name", f.state)
+        if str(state).upper().endswith("ACTIVE"):
+            return f
+        if str(state).upper().endswith("FAILED"):
+            raise GeminiError("Gemini رفض الملف (FAILED). جرّب صيغة تانية زي mp3.")
+        time.sleep(2)
+        f = client.files.get(name=f.name)
+    raise GeminiError("الملف اتأخر في الرفع. جرّب تاني.")
+
+
+def request_note(file_obj):
+    """يطلب المذكرة من Gemini ويرجّع (dict, النص الخام)."""
+    client = get_client()
+    try:
+        interaction = client.interactions.create(
+            model=GEMINI_MODEL,
+            system_instruction=SYSTEM_PROMPT,
+            input=[
+                {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
+                {"type": "text", "text": USER_PROMPT},
+            ],
+            generation_config={"max_output_tokens": 24000},
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _explain(exc)
+    raw = interaction.output_text or ""
+    if not raw.strip():
+        raise GeminiError("Gemini رجّع رد فاضي. جرّب تاني.")
+    return parse_note_json(raw), raw
+
+
+def delete_file(file_obj):
+    try:
+        get_client().files.delete(name=file_obj.name)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def parse_note_json(raw):
+    """يستخرج JSON من رد الموديل (بيتسامح مع ```json وزيادة كلام)."""
+    txt = raw.strip()
+    txt = re.sub(r"^```(?:json)?", "", txt).strip()
+    txt = re.sub(r"```$", "", txt).strip()
+    start, end = txt.find("{"), txt.rfind("}")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(txt[start:end + 1])
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    return fallback_note(raw)
+
+
+def fallback_note(raw):
+    """لو الموديل مارجّعش JSON سليم: بنرسم النص زي ما هو بدل ما نضيّع الشغل."""
+    lines = [l.strip(" -•\t") for l in raw.splitlines()]
+    points = [l for l in lines if len(l) > 25][:40]
+    return {
+        "title": "مذكرة محاضرة",
+        "summary": [],
+        "sections": [{"heading": "المذكرة (نص خام، الموديل مارجّعش JSON منظم)", "points": points}],
+        "stressed": [],
+        "exam_takeaways": [],
+    }
+
+
+# ============================================================
+#  تليجرام
+# ============================================================
+
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+# الصيغ اللي Gemini بيقبلها (من دوكيومنتيشن Audio understanding)
+SUPPORTED = {
+    ".mp3": "audio/mp3", ".m4a": "audio/m4a", ".mp4": "audio/mp4",
+    ".wav": "audio/wav", ".ogg": "audio/ogg", ".oga": "audio/ogg",
+    ".opus": "audio/opus", ".aac": "audio/aac", ".flac": "audio/flac",
+    ".aiff": "audio/aiff", ".aif": "audio/aiff", ".webm": "audio/webm",
+}
+
+WELCOME = (
+    "أهلاً 👋\n\n"
+    "ابعتلي تسجيل المحاضرة وأنا أرجّعلك مذكرة PDF عربية مرتّبة: "
+    "عنوان، أقسام، النقاط المهمة، وتوقيت اللي الدكتور أكد عليه.\n\n"
+    "• الصيغ: mp3 / m4a / wav / ogg / oga / opus / aac / flac / aiff / webm\n"
+    "• أقصى حجم: ٢٠ ميجا (ده حد تليجرام نفسه للبوتات)\n"
+    "• التسجيل الطويل: ابعته mp3 بجودة أقل أو قسّمه جزئين\n\n"
+    "ابعت الملف وأنا أبدأ على طول."
+)
+
+BUSY_USERS = set()
+JOB_LOCK = asyncio.Semaphore(1)   # محاضرة واحدة في نفس الوقت (أرفق للحد المجاني)
+
+
+# تليجرام بيبعت أنواع زي audio/mpeg، وGemini بيسميها audio/mp3
+MIME_ALIASES = {
+    "audio/mpeg": "audio/mp3", "audio/x-mp3": "audio/mp3", "audio/mp3": "audio/mp3",
+    "audio/x-m4a": "audio/m4a", "audio/m4a": "audio/m4a", "audio/mp4": "audio/m4a",
+    "audio/x-wav": "audio/wav", "audio/wave": "audio/wav",
+    "audio/vorbis": "audio/ogg", "audio/x-ogg": "audio/ogg",
+    "audio/x-flac": "audio/flac", "audio/x-aiff": "audio/aiff",
+}
+
+
+def _pick_mime(filename, declared):
+    ext = Path(filename or "").suffix.lower()
+    if ext in SUPPORTED:
+        return SUPPORTED[ext]
+    declared = (declared or "").lower().split(";")[0].strip()
+    if declared in SUPPORTED.values():
+        return declared
+    return MIME_ALIASES.get(declared)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(WELCOME)
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"chat id: {update.effective_chat.id}")
+
+
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    media = msg.audio or msg.voice or msg.document
+    if media is None:
+        return
+
+    user_id = update.effective_user.id
+    name = getattr(media, "file_name", "") or ""
+    declared = getattr(media, "mime_type", "") or ""
+    size = media.file_size or 0
+    duration = getattr(media, "duration", 0) or 0
+
+    # ---- فلتر الحجم: حد تليجرام نفسه ----
+    if size > MAX_TELEGRAM_MB * 1024 * 1024:
+        await msg.reply_text(
+            f"الملف حجمه {size / 1048576:.1f} ميجا، وتليجرام مش بيسمح للبوت ينزّل أكتر من "
+            f"{MAX_TELEGRAM_MB} ميجا.\n\n"
+            "الحل: قلّل جودة التسجيل (mp3 64kbps كفاية للتفريغ)، أو قسّمه جزئين "
+            "وابعتهملي ورا بعض."
+        )
+        return
+
+    # ---- فلتر الصيغة ----
+    mime = _pick_mime(name, declared)
+    if mime is None:
+        if msg.document and not declared.startswith("audio/"):
+            await msg.reply_text(
+                "الملف ده مش صوت. ابعته mp3 أو m4a أو wav أو ogg، "
+                "أو ابعته كـ voice note من تليجرام."
+            )
+        else:
+            await msg.reply_text(
+                f"الصيغة «{Path(name).suffix or 'مش معروفة'}» مش مدعومة.\n"
+                "الصيغ الشغالة: mp3 / m4a / wav / ogg / oga / opus / aac / flac / aiff / webm."
+            )
+        return
+
+    if user_id in BUSY_USERS:
+        await msg.reply_text("عندك محاضرة بتتعالج دلوقتي. استنى تخلص وأنا أبدأ في اللي بعدها.")
+        return
+
+    BUSY_USERS.add(user_id)
+    workdir = tempfile.mkdtemp(prefix="lecture_")
+    status = None
+    try:
+        status = await msg.reply_text("⏳ وصلني الملف. بننزّله...")
+
+        tg_file = await context.bot.get_file(media.file_id)
+        ext = (Path(name).suffix.lower()
+               or Path(getattr(tg_file, "file_path", "") or "").suffix.lower()
+               or ".mp3")
+        audio_path = os.path.join(workdir, "lecture" + ext)
+        await tg_file.download_to_drive(custom_path=audio_path)
+
+        if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
+            await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
+            return
+
+        async with JOB_LOCK:
+            await status.edit_text("⬆️ بنرفع الملف على Gemini...")
+            file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
+
+            await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة... (المحاضرة الطويلة بتاخد دقايق)")
+            try:
+                note, raw = await asyncio.to_thread(request_note, file_obj)
+            finally:
+                await asyncio.to_thread(delete_file, file_obj)
+
+            await status.edit_text("📝 بيرتّب المذكرة في PDF...")
+            safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
+            pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
+            meta = {"filename": name, "duration": duration}
+            await asyncio.to_thread(build_note_pdf, note, meta, pdf_path)
+
+        with open(pdf_path, "rb") as fh:
+            await msg.reply_document(
+                document=fh,
+                filename=os.path.basename(pdf_path),
+                caption="✅ المذكرة جاهزة. النقاط الملوّنة هي اللي الدكتور أكد عليها.",
+            )
+        await status.edit_text("✅ خلصت. المذكرة فوق 👆")
+
+    except GeminiError as exc:
+        if status:
+            await status.edit_text(f"⚠️ {exc}")
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        if status:
+            await status.edit_text(f"⚠️ حصلت مشكلة مش متوقعة: {str(exc)[:250]}")
+    finally:
+        BUSY_USERS.discard(user_id)
+        for p in Path(workdir).glob("*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        try:
+            os.rmdir(workdir)
+        except OSError:
+            pass
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "ده فيديو، وأنا بشتغل على الصوت. حوّله mp3 أو m4a وابعته، "
+        "أو سجّل المحاضرة صوت بس المرة الجاية (أخف وأسرع في الرفع)."
+    )
+
+
+def build_app():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(MessageHandler(
+        filters.AUDIO | filters.VOICE | filters.Document.ALL, handle_media))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.VIDEO_NOTE, handle_video))
+    return app
+
+
+def start_health_server(port):
+    """سيرفر HTTP صغير، محتاجه بس لو شغّال على استضافة زي Render (بتبص على بورت)."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("0.0.0.0", int(port)), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"[health] بيسمع على بورت {port}")
+
+
+async def _run(app):
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    print(f"[bot] شغال على موديل {GEMINI_MODEL}")
+    port = os.getenv("PORT")
+    if port:
+        start_health_server(port)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except NotImplementedError:
+            pass
+    await stop.wait()
+    await app.updater.stop()
+    await app.stop()
+    await app.shutdown()
+
+
+# ============================================================
+#  اختبار محلي من غير توكن: بيولّد PDF من بيانات وهمية
+# ============================================================
+
+SAMPLE_NOTE = {
+    "title": "Drugs used in Parkinsonism | أدوية الباركنسون",
+    "summary": [
+        "الباركنسون نقص دوبامين في الـ striatum بسبب موت خلايا substantia nigra.",
+        "الـ levodopa لسه الأساس، وبيتاخد مع carbidopa عشان يقلل التكسير في الطرف.",
+        "الـ D2 agonists بديل أول في المرضى الصغيرين وفي تقلبات الـ levodopa.",
+    ],
+    "sections": [
+        {"heading": "١. الفكرة الأساسية", "points": [
+            {"text": "موت خلايا substantia nigra pars compacta بيقلل الدوبامين في الـ striatum.", "important": False},
+            {"text": "الأعراض بتظهر لما يفقد أكتر من ٨٠٪ من الدوبامين.", "important": True},
+        ]},
+        {"heading": "٢. الأدوية", "points": [
+            {"text": "levodopa + carbidopa هو الـ gold standard.", "important": False},
+            {"text": "carbidopa peripheral decarboxylase inhibitor ومش بتعدي الـ blood brain barrier.", "important": True},
+            {"text": "entacapone بيقفل الـ COMT فبيطوّل عمر الـ levodopa ويقلل الـ wearing off.", "important": False},
+            {"text": "benztropine و trihexyphenidyl: anticholinergics، الأقوى في الـ resting tremor.", "important": False},
+        ]},
+    ],
+    "stressed": [
+        {"timestamp": "00:12:30", "text": "carbidopa مش بتعدي الـ BBB، ودي نقطة سؤال شائع."},
+        {"timestamp": "00:31:05", "text": "الـ on-off phenomenon بتحصل مع الاستخدام الطويل للـ levodopa."},
+        {"timestamp": "00:44:12", "text": "الـ anticholinergic أفضل اختيار للرعاش في المريض الصغير في السن."},
+    ],
+    "exam_takeaways": [
+        "carbidopa = peripheral decarboxylase inhibitor، مش central.",
+        "reserpine و alpha-methyldopa و metyrosine كلهم بيوحّشوا الباركنسون.",
+        "الرعاش بيستجيب للـ anticholinergics أكتر من الـ levodopa.",
+        "الـ on-off = تقلبات حركية مع الاستخدام الطويل للـ levodopa.",
+    ],
+}
+
+
+def selftest():
+    setup_fonts()
+    out = BASE_DIR / "selftest-note.pdf"
+    build_note_pdf(SAMPLE_NOTE, {"filename": "lecture-01.m4a", "duration": 2760}, out)
+    print(f"تم: {out}")
+    return 0
+
+
+def main():
+    if "--selftest" in sys.argv:
+        return selftest()
+    missing = []
+    if not BOT_TOKEN:
+        missing.append("BOT_TOKEN")
+    if not GEMINI_API_KEY:
+        missing.append("GEMINI_API_KEY")
+    if missing:
+        print("ناقص: " + " و ".join(missing))
+        print("حطهم في أول الملف، أو في config.env، أو كـ environment variables.")
+        return 1
+    try:
+        setup_fonts()
+    except Exception as exc:  # noqa: BLE001
+        print("مشكلة في تجهيز الخط العربي:", exc)
+        print("نزّل Amiri-Regular.ttf و Amiri-Bold.ttf من github.com/google/fonts "
+              "(مجلد ofl/amiri) وحطهم في فولدر fonts جنب bot.py، وبعدها شغّله تاني.")
+        return 1
+    app = build_app()
+    asyncio.run(_run(app))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
