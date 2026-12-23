@@ -729,10 +729,10 @@ def upload_audio(path, mime, display_name):
     raise GeminiError("الملف اتأخر في الرفع. جرّب تاني.")
 
 
-def _create_interaction(client, **kwargs):
+def _create_interaction(client, models=None, **kwargs):
     """يجرب الموديل السريع الأول، ولو زحمة (503) يبدل لموديل تاني على طول."""
     last = None
-    for model in dict.fromkeys(FALLBACK_MODELS):
+    for model in dict.fromkeys(models or FALLBACK_MODELS):
         try:
             return client.interactions.create(model=model, **kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -778,7 +778,7 @@ def request_transcript(file_obj):
     client = get_client()
     try:
         interaction = _create_interaction(
-            client,
+            client, models=["gemini-3.6-flash", "gemini-3.8-flash", GEMINI_MODEL],
             input=[
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
                 {"type": "text", "text": TRANSCRIPT_PROMPT},
@@ -800,7 +800,7 @@ QUESTIONS_PROMPT = """اسمع المحاضرة وطلّع كل الأسئلة �
 def request_questions(file_obj):
     client = get_client()
     try:
-        interaction = _create_interaction(client, input=[
+        interaction = _create_interaction(client, models=["gemini-3.6-flash", "gemini-3.8-flash", GEMINI_MODEL], input=[
             {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
             {"type": "text", "text": QUESTIONS_PROMPT}], generation_config={"max_output_tokens": 9000})
     except Exception as exc:
