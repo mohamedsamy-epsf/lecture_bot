@@ -893,7 +893,7 @@ def fallback_note(raw):
 #  تليجرام
 # ============================================================
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputProfilePhotoStatic
 from telegram.ext import CallbackQueryHandler, Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 # الصيغ اللي Gemini بيقبلها (من دوكيومنتيشن Audio understanding)
@@ -1291,8 +1291,7 @@ async def _set_profile(app):
     photo = BASE_DIR / "profile.jpg"
     if photo.exists():
         try:
-            with open(photo, "rb") as fh:
-                await app.bot.set_my_profile_photo(photo=fh)
+            await app.bot.set_my_profile_photo(photo=InputProfilePhotoStatic(photo=photo.read_bytes()))
             print("[bot] الصورة اتغيرت")
         except Exception as exc:
             print("[bot] تغيير الصورة فشل", exc)
