@@ -944,15 +944,38 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text("الاختيار ده انتهى، ابعت الريك تاني.")
 
 
+async def _progress(status, stop):
+    pct = 5
+    while not stop.is_set():
+        bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
+        try:
+            await status.edit_text(f"⏳ بيحضّر ملفاتك... {pct}%\n{bar}")
+        except Exception:
+            pass
+        pct = min(95, pct + 5)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=4)
+        except asyncio.TimeoutError:
+            pass
+
+
 async def _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes=None):
     modes = modes or {"medical", "transcript"}
     if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
         await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
         return
+    stop = asyncio.Event()
+    prog_task = asyncio.create_task(_progress(status, stop))
+    try:
+        return await _process_inner(msg, status, audio_path, mime, name, duration, workdir, modes)
+    finally:
+        stop.set()
+        prog_task.cancel()
+
+async def _process_inner(msg, status, audio_path, mime, name, duration, workdir, modes):
     async with JOB_LOCK:
-        await status.edit_text("⬆️ بنرفع الملف على Gemini...")
         file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
-        await status.edit_text("🎧 بيفرّغ المحاضرة ويطلّع المذكرة...")
+        pass
         try:
             jobs = {}
             if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
@@ -964,7 +987,7 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir,
             questions = results.get("questions", "")
         finally:
             await asyncio.to_thread(delete_file, file_obj)
-        await status.edit_text("📝 بيرتّب الملفات في PDF...")
+        pass
         safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
         pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
         meta = {"filename": name, "duration": duration}
@@ -990,7 +1013,7 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir,
                 filename=os.path.basename(transcript_path),
                 caption="✅ التفريغ الحرفي للمحاضرة.",
             )
-    await status.edit_text("✅ خلصت. الملفات فوق 👆")
+    await status.edit_text("✅ خلصت 100%. الملفات فوق 👆")
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1167,7 +1190,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_app():
-    builder = Application.builder().token(BOT_TOKEN)
+    builder = Application.builder().token(BOT_TOKEN).concurrent_updates(True)
     if BOT_API_ROOT:
         builder = (builder.base_url(f"{BOT_API_ROOT}/bot")
                           .base_file_url(f"{BOT_API_ROOT}/file/bot")
