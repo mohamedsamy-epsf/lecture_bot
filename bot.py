@@ -570,7 +570,7 @@ def _render(note, meta, path, total):
     doc = EnglishNotePDF(path, title, total)
     mcq_all = []
     sections = [x for x in (note.get("sections") or []) if isinstance(x, dict)]
-    for i, sec in enumerate(sections[:16], 1):
+    for i, sec in enumerate(sections[:80], 1):
         heading = str(sec.get("heading") or "").strip()
         if not heading:
             continue
@@ -776,7 +776,7 @@ TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً زي ما ات�
 """
 
 
-def request_transcript(file_obj):
+def request_transcript(file_obj, offset_min=0):
     """تفريغ حرفي سريع، بيشتغل بالتوازي مع المذكرة الطبية."""
     client = get_client()
     try:
@@ -784,7 +784,7 @@ def request_transcript(file_obj):
             client, models=["gemini-3.6-flash", "gemini-3.8-flash", GEMINI_MODEL],
             input=[
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
-                {"type": "text", "text": TRANSCRIPT_PROMPT},
+                {"type": "text", "text": TRANSCRIPT_PROMPT + f"\nالجزء ده بيبدأ عند الدقيقة {offset_min} من المحاضرة، فابدأ التوقيتات من [{offset_min:02d}:00] وزوّد عليها."},
             ],
             generation_config={"max_output_tokens": 16000},
         )
@@ -975,6 +975,31 @@ async def _progress(status, stop):
             pass
 
 
+def _split_audio(audio_path, workdir, chunk_sec=480):
+    """يقسم المحاضرة الطويلة أجزاء 8 دقايق بـ ffmpeg. يرجع [(path, offset_min)]."""
+    import subprocess
+    try:
+        out = subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",audio_path],
+                             capture_output=True, text=True, timeout=60)
+        dur = float(out.stdout.strip() or 0)
+    except Exception:
+        dur = 0
+    if dur <= chunk_sec + 60:
+        return [(audio_path, 0)]
+    chunks = []
+    start = 0
+    i = 0
+    while start < dur:
+        cp = os.path.join(workdir, f"chunk{i}.mp3")
+        r = subprocess.run(["ffmpeg","-y","-v","error","-ss",str(start),"-t",str(chunk_sec),
+                            "-i",audio_path,"-vn","-ac","1","-ar","16000","-b:a","64k",cp],
+                           capture_output=True, timeout=600)
+        if r.returncode == 0 and os.path.exists(cp) and os.path.getsize(cp) > 1000:
+            chunks.append((cp, start // 60))
+        start += chunk_sec; i += 1
+    return chunks or [(audio_path, 0)]
+
+
 async def _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes=None):
     modes = modes or {"medical", "transcript"}
     if os.path.getsize(audio_path) > MAX_UPLOAD_MB * 1024 * 1024:
@@ -990,20 +1015,29 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir,
 
 async def _process_inner(msg, status, audio_path, mime, name, duration, workdir, modes):
     async with JOB_LOCK:
-        file_obj = await asyncio.to_thread(upload_audio, audio_path, mime, name or "lecture")
-        pass
-        try:
-            jobs = {}
-            if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
-            if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj)
-            if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
-            results = dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
-            note, raw = results.get("note", ({"title": "Lecture"}, ""))
-            transcript = results.get("transcript", "")
-            questions = results.get("questions", "")
-        finally:
-            await asyncio.to_thread(delete_file, file_obj)
-        pass
+        chunks = await asyncio.to_thread(_split_audio, audio_path, workdir)
+        print(f"[bot] المحاضرة اتقسمت {len(chunks)} جزء")
+        note = {"title": "Lecture", "sections": [], "important_notes": []}
+        transcript_parts, question_parts = [], []
+        for cp, offset in chunks:
+            file_obj = await asyncio.to_thread(upload_audio, cp, "audio/mpeg" if cp.endswith(".mp3") else mime, name or "lecture")
+            try:
+                jobs = {}
+                if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
+                if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset)
+                if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
+                results = dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
+            finally:
+                await asyncio.to_thread(delete_file, file_obj)
+            if "note" in results:
+                n, _raw = results["note"]
+                if note["title"] == "Lecture" and n.get("title"): note["title"] = n["title"]
+                note["sections"].extend(n.get("sections") or [])
+                note["important_notes"].extend(n.get("important_notes") or [])
+            if results.get("transcript"): transcript_parts.append(results["transcript"])
+            if results.get("questions"): question_parts.append(results["questions"])
+        transcript = "\n\n".join(transcript_parts)
+        questions = "\n\n".join(question_parts)
         safe = re.sub(r"[^\w\u0600-\u06FF-]+", "_", (note.get("title") or "lecture"))[:40].strip("_")
         pdf_path = os.path.join(workdir, f"{safe or 'lecture'}.pdf")
         meta = {"filename": name, "duration": duration}
