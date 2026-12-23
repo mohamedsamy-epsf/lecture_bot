@@ -659,6 +659,8 @@ Rules you must follow:
 - "important_notes": collect the highest-yield facts from the whole lecture (5 to 10), short and direct.
 - Use ONLY what the lecturer actually said. Do not add outside knowledge, do not invent numbers, doses, drug names or classifications that were not mentioned.
 - If the lecturer stressed or repeated something, make sure it appears in mcq_points and important_notes.
+
+Make it highly professional: precise medical terminology, mechanism -> effect -> clinical relevance chains, comparisons between similar drugs/classes as separate points, doses/numbers exactly as stated, and a short 'Clinical Pearl' style point where the lecturer gave a practical tip. Never add facts not in the recording.
 """
 
 _client = None
@@ -743,7 +745,7 @@ def request_note(file_obj):
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
                 {"type": "text", "text": USER_PROMPT},
             ],
-            generation_config={"max_output_tokens": 9000},
+            generation_config={"max_output_tokens": 14000},
         )
     except Exception as exc:  # noqa: BLE001
         raise _explain(exc)
@@ -753,11 +755,12 @@ def request_note(file_obj):
     return parse_note_json(raw), raw
 
 
-TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً زي ما اتقال بالظبط، بالعربي المصري والمصطلحات الإنجليزي زي ما هي.
-- اكتب الكلام في فقرات قصيرة، كل فقرة فكرة.
+TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً زي ما اتقال بالظبط، مع توقيت كل جزء.
+- قسّم التفريغ لأجزاء قصيرة (كل 20-40 ثانية تقريباً)، وابدأ كل جزء بالتوقيت بصيغة [دقائق:ثواني] زي [00:00] و[01:25] و[12:40].
+- اكتب الكلام العربي بالعربي زي ما اتقال (مصري)، وأي كلمة أو مصطلح إنجليزي اكتبه بالإنجليزي زي ما هو بالظبط.
 - متلخصش ومتضيفش أي حاجة من عندك، ومتحذفش معلومة.
 - لو كلمة مش واضحة اكتب [مش واضح] مكانها.
-- ارجع النص بس من غير أي مقدمة.
+- كل جزء في فقرة لوحده يبدأ بالتوقيت، وارجع النص بس من غير أي مقدمة.
 """
 
 
