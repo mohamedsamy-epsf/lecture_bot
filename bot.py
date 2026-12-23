@@ -371,6 +371,8 @@ class NotePDF:
             self.c.drawRightString(PAGE_W - MARGIN, self.y, shape(ln))
             self.y -= size * 1.5
 
+
+
     def close(self):
         self._footer()
         self.c.showPage()
@@ -558,6 +560,31 @@ class EnglishNotePDF:
             y -= lead
         self.y = top - h - 14
 
+    def arabic_box(self, text):
+        setup_fonts()
+        size = 11
+        max_w = PAGE_W - 2 * MARGIN - 24
+        lines = wrap_text(text, FONT, size, max_w)
+        if not lines:
+            return
+        lead = size * 1.6
+        h = 22 + len(lines) * lead + 10
+        self._ensure(h + 8)
+        top = self.y + 12
+        self.c.setFillColorRGB(0.90, 0.94, 0.99)
+        self.c.roundRect(MARGIN, top - h, PAGE_W - 2 * MARGIN, h, 4, fill=1, stroke=0)
+        self.c.setFillColorRGB(*NAVY)
+        self.c.rect(PAGE_W - MARGIN - 3, top - h, 3, h, fill=1, stroke=0)
+        self.c.setFont(FONT_B, 10)
+        self.c.drawRightString(PAGE_W - MARGIN - 12, top - 16, shape("الشرح بالعربي"))
+        self.c.setFillColorRGB(*INK)
+        self.c.setFont(FONT, size)
+        y = top - 16 - lead
+        for ln in lines:
+            self.c.drawRightString(PAGE_W - MARGIN - 12, y, shape(ln))
+            y -= lead
+        self.y = top - h - 14
+
     def close(self):
         self._footer()
         self.c.showPage()
@@ -586,6 +613,8 @@ def _render(note, meta, path, total):
                         doc.paragraph(txt, bullet=True)
                 if str(sub.get("visual") or "").strip():
                     doc.mcq_box("VISUAL: " + str(sub["visual"]).strip())
+                if str(sub.get("arabic_box") or "").strip():
+                    doc.arabic_box(str(sub["arabic_box"]).strip())
                 for m in (sub.get("mcq_points") or [])[:4]:
                     if str(m).strip():
                         doc.mcq_box(str(m).strip())
@@ -655,7 +684,8 @@ Return JSON only (nothing before or after it), exactly in this shape:
             {"text": "One clear study point. Mark key terms like **dopamine** with double asterisks."}
           ],
           "mcq_points": ["The single most exam-testable fact of this subsection, as one complete sentence."],
-          "visual": "A one-line flow diagram using arrows, e.g. Drug -> receptor blocked -> effect -> side effect"
+          "visual": "A one-line flow diagram using arrows, e.g. Drug -> receptor blocked -> effect -> side effect",
+          "arabic_box": "شرح وترجمة الجزء ده بالعربي بس"
         }
       ]
     }
@@ -672,7 +702,7 @@ Rules you must follow:
 - Use ONLY what the lecturer actually said. Do not add outside knowledge, do not invent numbers, doses, drug names or classifications that were not mentioned.
 - If the lecturer stressed or repeated something, make sure it appears in mcq_points and important_notes.
 
-Make it highly professional: precise medical terminology, mechanism -> effect -> clinical relevance chains, comparisons between similar drugs/classes as separate points, doses/numbers exactly as stated, and a short 'Clinical Pearl' style point where the lecturer gave a practical tip. Never add facts not in the recording. After each key English medical term, add a short Arabic explanation in parentheses, e.g. **Dopamine** (الدوبامين: ناقل عصبي). Mark every point the lecturer emphasized or said will come in the exam inside mcq_points.
+Make it highly professional: precise medical terminology, mechanism -> effect -> clinical relevance chains, comparisons between similar drugs/classes as separate points, doses/numbers exactly as stated, and a short 'Clinical Pearl' style point where the lecturer gave a practical tip. Never add facts not in the recording. Keep points in English ONLY, no Arabic words inside them. For each subsection add "arabic_box": a clear Arabic translation and explanation of that subsection's content, written in Arabic only. Mark every point the lecturer emphasized or said will come in the exam inside mcq_points.
 """
 
 _client = None
@@ -767,12 +797,13 @@ def request_note(file_obj):
     return parse_note_json(raw), raw
 
 
-TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً زي ما اتقال بالظبط، مع توقيت كل جزء.
-- قسّم التفريغ لأجزاء قصيرة (كل 20-40 ثانية تقريباً)، وابدأ كل جزء بالتوقيت بصيغة [دقائق:ثواني] زي [00:00] و[01:25] و[12:40].
-- اكتب الكلام العربي بالعربي زي ما اتقال (مصري)، وأي كلمة أو مصطلح إنجليزي اكتبه بالإنجليزي زي ما هو بالظبط.
-- متلخصش ومتضيفش أي حاجة من عندك، ومتحذفش معلومة.
-- لو كلمة مش واضحة اكتب [مش واضح] مكانها.
-- كل جزء في فقرة لوحده يبدأ بالتوقيت، وارجع النص بس من غير أي مقدمة.
+TRANSCRIPT_PROMPT = """فرّغ التسجيل ده حرفياً بالظبط زي ما الدكتور قاله كلمة كلمة.
+- من غير توقيتات خالص.
+- الكلام العربي بالعربي زي ما اتقال، وأي كلمة إنجليزي اكتبها بالإنجليزي زي ما هي.
+- متلخصش ومتعيدش صياغة ومتضيفش ومتحذفش أي حاجة.
+- قسّم الكلام فقرات قصيرة حسب الأفكار.
+- لو كلمة مش واضحة اكتب [مش واضح].
+- ارجع النص بس.
 """
 
 
@@ -784,7 +815,7 @@ def request_transcript(file_obj, offset_min=0):
             client, models=["gemini-3.6-flash", "gemini-3.8-flash", GEMINI_MODEL],
             input=[
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
-                {"type": "text", "text": TRANSCRIPT_PROMPT + f"\nالجزء ده بيبدأ عند الدقيقة {offset_min} من المحاضرة، فابدأ التوقيتات من [{offset_min:02d}:00] وزوّد عليها."},
+                {"type": "text", "text": TRANSCRIPT_PROMPT},
             ],
             generation_config={"max_output_tokens": 16000},
         )
@@ -794,7 +825,7 @@ def request_transcript(file_obj, offset_min=0):
 
 
 QUESTIONS_PROMPT = """اسمع المحاضرة وطلّع كل الأسئلة المهمة اللي الدكتور أكد عليها أو قال إنها مهمة أو جاية في الامتحان.
-- اكتب كل سؤال بالإنجليزي بصيغة امتحان (MCQ لو ينفع) مع الإجابة الصحيحة وشرح قصير بالعربي تحتها.
+- اكتب كل سؤال وإجابته بالإنجليزي بس في جزء لوحده، وبعده سطر فيه --- وبعده الشرح بالعربي بس في جزء لوحده. متخلطش العربي وسط الإنجليزي.
 - رتّب الأسئلة حسب ترتيب المحاضرة، ورقّمها.
 - متخترعش أسئلة من بره المحاضرة؛ بس اللي الدكتور أكد عليه أو كرره أو قال مهم/امتحان.
 - ارجع النص بس.
