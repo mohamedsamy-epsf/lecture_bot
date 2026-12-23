@@ -991,44 +991,20 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text("الاختيار ده انتهى، ابعت الريك تاني.")
 
 
-async def _progress(status, stop):
-    pct = 5
+async def _progress(status, stop, est_sec=180):
+    pct = 1
+    interval = max(1.5, est_sec / 100)
     while not stop.is_set():
         bar = "█" * (pct // 10) + "░" * (10 - pct // 10)
         try:
             await status.edit_text(f"⏳ بيحضّر ملفاتك... {pct}%\n{bar}")
         except Exception:
             pass
-        pct = min(95, pct + 5)
+        pct = min(99, pct + 1)
         try:
-            await asyncio.wait_for(stop.wait(), timeout=4)
+            await asyncio.wait_for(stop.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
-
-
-def _split_audio(audio_path, workdir, chunk_sec=480):
-    """يقسم المحاضرة الطويلة أجزاء 8 دقايق بـ ffmpeg. يرجع [(path, offset_min)]."""
-    import subprocess
-    try:
-        out = subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",audio_path],
-                             capture_output=True, text=True, timeout=60)
-        dur = float(out.stdout.strip() or 0)
-    except Exception:
-        dur = 0
-    if dur <= chunk_sec + 60:
-        return [(audio_path, 0)]
-    chunks = []
-    start = 0
-    i = 0
-    while start < dur:
-        cp = os.path.join(workdir, f"chunk{i}.mp3")
-        r = subprocess.run(["ffmpeg","-y","-v","error","-ss",str(start),"-t",str(chunk_sec),
-                            "-i",audio_path,"-vn","-ac","1","-ar","16000","-b:a","64k",cp],
-                           capture_output=True, timeout=600)
-        if r.returncode == 0 and os.path.exists(cp) and os.path.getsize(cp) > 1000:
-            chunks.append((cp, start // 60))
-        start += chunk_sec; i += 1
-    return chunks or [(audio_path, 0)]
 
 
 async def _process_audio(msg, status, audio_path, mime, name, duration, workdir, modes=None):
@@ -1037,7 +1013,8 @@ async def _process_audio(msg, status, audio_path, mime, name, duration, workdir,
         await status.edit_text("الملف كبير أوي على Gemini. قسّمه جزئين.")
         return
     stop = asyncio.Event()
-    prog_task = asyncio.create_task(_progress(status, stop))
+    est = max(60, int((duration or 1800) / 8) * max(1, len(modes)))
+    prog_task = asyncio.create_task(_progress(status, stop, est))
     try:
         return await _process_inner(msg, status, audio_path, mime, name, duration, workdir, modes)
     finally:
