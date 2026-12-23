@@ -41,7 +41,8 @@ GEMINI_API_KEY = ""   # المفتاح من Google AI Studio
 # ============================================================
 
 # الموديل. لو طلعلك خطأ 429 (الحد المجاني)، جرّب موديل تاني من اللي تحت.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODELS = [GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash"]
 # بدائل مجانية على الـ free tier وقت كتابة الملف:
 #   gemini-3.8-flash  |  gemini-3.6-flash  |  gemini-3.5-flash-lite  |  gemini-helium
 
@@ -717,12 +718,26 @@ def upload_audio(path, mime, display_name):
     raise GeminiError("الملف اتأخر في الرفع. جرّب تاني.")
 
 
+def _create_interaction(client, **kwargs):
+    """يجرب الموديل السريع الأول، ولو زحمة (503) يبدل لموديل تاني على طول."""
+    last = None
+    for model in dict.fromkeys(FALLBACK_MODELS):
+        try:
+            return client.interactions.create(model=model, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if "503" not in str(exc) and "high demand" not in str(exc) and "UNAVAILABLE" not in str(exc):
+                raise
+            print(f"[gemini] {model} زحمة، بنبدل لموديل تاني")
+    raise last
+
+
 def request_note(file_obj):
     """يطلب المذكرة من Gemini ويرجّع (dict, النص الخام)."""
     client = get_client()
     try:
-        interaction = client.interactions.create(
-            model=GEMINI_MODEL,
+        interaction = _create_interaction(
+            client,
             system_instruction=SYSTEM_PROMPT,
             input=[
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
@@ -750,8 +765,8 @@ def request_transcript(file_obj):
     """تفريغ حرفي سريع، بيشتغل بالتوازي مع المذكرة الطبية."""
     client = get_client()
     try:
-        interaction = client.interactions.create(
-            model=GEMINI_MODEL,
+        interaction = _create_interaction(
+            client,
             input=[
                 {"type": "audio", "uri": file_obj.uri, "mime_type": file_obj.mime_type},
                 {"type": "text", "text": TRANSCRIPT_PROMPT},
