@@ -1046,16 +1046,20 @@ async def _process_inner(msg, status, audio_path, mime, name, duration, workdir,
         print(f"[bot] المحاضرة اتقسمت {len(chunks)} جزء")
         note = {"title": "Lecture", "sections": [], "important_notes": []}
         transcript_parts, question_parts = [], []
-        for cp, offset in chunks:
-            file_obj = await asyncio.to_thread(upload_audio, cp, "audio/mpeg" if cp.endswith(".mp3") else mime, name or "lecture")
-            try:
-                jobs = {}
-                if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
-                if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset)
-                if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
-                results = dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
-            finally:
-                await asyncio.to_thread(delete_file, file_obj)
+        sem = asyncio.Semaphore(4)
+        async def _one_chunk(cp, offset):
+            async with sem:
+                file_obj = await asyncio.to_thread(upload_audio, cp, "audio/mpeg" if cp.endswith(".mp3") else mime, name or "lecture")
+                try:
+                    jobs = {}
+                    if "medical" in modes: jobs["note"] = asyncio.to_thread(request_note, file_obj)
+                    if "transcript" in modes: jobs["transcript"] = asyncio.to_thread(request_transcript, file_obj, offset)
+                    if "questions" in modes: jobs["questions"] = asyncio.to_thread(request_questions, file_obj)
+                    return dict(zip(jobs.keys(), await asyncio.gather(*jobs.values())))
+                finally:
+                    await asyncio.to_thread(delete_file, file_obj)
+        all_results = await asyncio.gather(*[_one_chunk(cp, off) for cp, off in chunks])
+        for results in all_results:
             if "note" in results:
                 n, _raw = results["note"]
                 if note["title"] == "Lecture" and n.get("title"): note["title"] = n["title"]
