@@ -778,7 +778,10 @@ def _create_interaction(client, models=None, **kwargs):
 
 GROQ_API_KEY = cfg("GROQ_API_KEY")
 
+_groq_cache = {}
 def _groq_transcribe(path):
+    if path in _groq_cache:
+        return _groq_cache[path]
     import requests
     with open(path, "rb") as fh:
         r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
@@ -787,13 +790,14 @@ def _groq_transcribe(path):
             data={"model": "whisper-large-v3-turbo", "response_format": "text"},
             timeout=300)
     r.raise_for_status()
-    return r.text.strip()
+    _groq_cache[path] = r.text.strip()
+    return _groq_cache[path]
 
 def _groq_chat(system, user, max_tokens=12000):
     import requests
     r = requests.post("https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-        json={"model": "llama-3.3-70b-versatile", "max_tokens": max_tokens,
+        json={"model": "openai/gpt-oss-120b", "max_tokens": max_tokens,
               "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
         timeout=300)
     r.raise_for_status()
